@@ -1093,7 +1093,8 @@ fn default_place(
         return (game.left, game.top + (game.bottom - game.top) / 5);
     }
     if let Some(from) = neighbour {
-        let y = from.top;
+        // The neighbour may hang over the bottom edge.
+        let y = from.top.min(game.bottom - height).max(game.top);
         let free = |x: &i32| {
             let apart = |other: &RECT| {
                 x + width <= other.left
@@ -1195,6 +1196,8 @@ mod tests {
         let at = |left| Some(RECT { left, top: 200, right: left + 420, bottom: 880 });
         assert_eq!(place(0, at(100)), (520, 200));
         assert_eq!(place(0, at(1600)), (1180, 200));
+        let low = Some(RECT { left: 1000, top: 700, right: 1420, bottom: 1380 });
+        assert_eq!(place(0, low), (1420, 400));
         // Left of it is taken, so it goes to the far side.
         assert_eq!(place(0, at(1580)), (1160, 200));
         assert_eq!(place(0, at(700)), (1120, 200));

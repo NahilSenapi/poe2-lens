@@ -2,3 +2,5 @@
 /staging/*
 /production/*
 !.gitkeep
+# Logs that testers send
+*.log

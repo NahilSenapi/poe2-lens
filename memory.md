@@ -48,7 +48,7 @@ PoE2 Lens, a Path of Exile 2 overlay in Rust: fast, clean, responsive, and light
 
 The official API offers none of this for PoE 2 (see above), so Ctrl+Shift+D takes one picture of the game and `src/scan.rs` reads it. One press, one picture: never poll. The picture is not saved or sent anywhere.
 
-- **Never tried in the real game.** Built and measured on screenshots found online, at 720p, 990p and 1080p.
+- First tried in the real game on 2026-12-30, by a tester at 2560x1440: price checks worked, and the XP bar was found (not yet compared with the true value). Gold, ritual windows and stash tabs are still untried there. Built and measured on screenshots found online, at 720p, 990p and 1080p.
 - **Stash tabs:** recognised by where their slots are. The right tab scored 1.00 on 5 screenshots, the best wrong one 0.54.
 - **Slot labels:** the borrowed layout had six special essences wrong. Each filled slot is now also compared with the item pictures, and a clearly different item wins. Only Currency, Essence, Expedition, Abyss and most of Ritual were checked against a screenshot.
 - **Counts:** compared with pictures of the game's digits, because Windows' text recognition misses single digits. All 33 counts checked against a hand-made list were right, "13.2K" included. The game rounds large counts itself.
@@ -77,7 +77,8 @@ The official API offers none of this for PoE 2 (see above), so Ctrl+Shift+D take
 - Currency is not listed under instant buyout (`securable`), so it uses `available`.
 - The bulk exchange endpoint needs a login (401).
 - Search answers include their cost as `complexity`. Damage and defence filters cost 5 each, plus 5 with a category or 10 with an exact base.
-- There is also a site-wide limit that answers 429 for every endpoint. The app obeys `Retry-After`. Keep test scripts to a few requests per minute.
+- Fetching offers has its own limits, apart from searching: 12 per 4 s, 16 per 12 s, 50 per 5 min, 1000 per 6 h. Searching also has 300 per 6 h. All are per IP address, so the website and other price checkers count too.
+- There is also a site-wide limit that answers 429 for every endpoint, without a policy header and with `Retry-After: 600`. In the first tester's log it struck after 15 searches and 15 fetches in about 2 minutes, half of what the published limits allow. The exact number is unknown, and that connection may have had other traffic. The app obeys `Retry-After`. Keep test scripts to a few requests per minute.
 - Searches are limited to 5 per 10 s, 15 per 60 s and 30 per 5 min. Going over can block the IP for 30 minutes, so the app stops before the limit.
 
 ## Known gaps
@@ -110,7 +111,7 @@ The official API offers none of this for PoE 2 (see above), so Ctrl+Shift+D take
 - No AVX2 or other processor-specific code: it made icon matching only 6% faster. The time was in `Picture::cut`, where `round()` is a function call; do not bring it back.
 - `theme::row` skips drawing out of sight, so rows must not move the cursor by themselves (`new_child`, not a scope).
 - Full LTO with one codegen unit: a release build takes about 3 minutes, for a 10% smaller exe.
-- Not tested on an AMD processor or graphics card.
+- Runs on an AMD processor and graphics card (Ryzen 9 7900X, Radeon RX 7800 XT) according to a tester's log.
 
 ## Icon
 

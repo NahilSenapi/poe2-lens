@@ -2,7 +2,7 @@
 
 An overlay for Path of Exile 2 on Windows: price checks, ritual window prices, and a tracker for time in map, XP and gold per hour.
 
-This is an early test version. It has not been tried in the real game yet, so expect things to go wrong, and please send your log when they do.
+This is an early test version. It has only been tried briefly in the real game, so expect things to go wrong, and please send your log when they do.
 
 ## Install
 
@@ -47,7 +47,7 @@ Send the log privately rather than posting it in public.
 - Does Ctrl+D show a price, for different kinds of items?
 - Are gold, XP and ritual items read correctly, at your resolution?
 - Does the time in map start and stop when it should?
-- Controllers, and AMD processors and graphics cards: none have been tried yet.
+- Controllers: none have been tried yet.
 
 ## What it does and does not do
 

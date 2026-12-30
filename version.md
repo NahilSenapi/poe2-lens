@@ -9,6 +9,14 @@ This project uses [Semantic Versioning](https://semver.org): MAJOR.MINOR.PATCH.
 While the version is 0.x, a MINOR release may also break things.
 The version number lives in `Cargo.toml`. Add an entry here for each one; `release.ps1` checks for it.
 
+## 0.5.2 (2026-12-30)
+
+- Fixed: a price check could fail with "limit reached" although the search itself had worked
+- Fixed: after a restart the app forgot how long the trade site asked it to wait, which could lead to a lockout of up to 30 minutes
+- Checking the same item again within 5 minutes shows the same answer without using up another search
+- Fixed: a window opened from another one could hang over the bottom of the screen
+- The message about the limit is clearer, and says that the website and other price checkers count too
+
 ## 0.5.1 (2026-12-30)
 
 - Fixed: "Open the log folder" did nothing on some PCs

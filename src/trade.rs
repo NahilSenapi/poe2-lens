@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
     path::Path,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const API: &str = "https://www.pathofexile.com/api/trade2";
@@ -44,18 +44,23 @@ const EXCHANGE_CATEGORIES: [&str; 15] = [
 const DOWNLOADS: usize = 4;
 /// The site locks out for up to 30 minutes. A nonsense answer must not block, or overflow the clock.
 const MAX_WAIT: u64 = 60 * 60;
+/// The same search within this time gets the same answer, because the site counts every search.
+const SEARCH_LIFETIME: Duration = Duration::from_secs(5 * 60);
+const WAITS_FILE: &str = "trade-waits.json";
 /// Most listings one fetch may ask for.
 const PAGE: usize = 10;
 const MAX_PAGES: usize = 3;
 /// Highest query cost accepted without a login. Costs below were measured, they are not documented.
 pub const MAX_COST: usize = 50;
 
+#[derive(Clone)]
 pub struct Listing {
     pub price: String,
     pub item_level: u64,
     pub listed: String,
 }
 
+#[derive(Clone)]
 pub struct Results {
     pub total: u64,
     pub listings: Vec<Listing>,
@@ -107,8 +112,58 @@ pub struct Client {
     agent: ureq::Agent,
     prices: Option<Prices>,
     icons: Vec<Icon>,
-    /// Searching or fetching before this gets the user's IP locked out, for up to 30 minutes.
-    blocked_until: Option<Instant>,
+    waits: Waits,
+    recent: HashMap<String, (Instant, Results)>,
+}
+
+/// Seconds since 1970 before which a request gets the user's IP locked out, for up to 30 minutes.
+/// The site counts the two kinds apart. Kept in a file, or a restart would forget them.
+#[derive(Default, Serialize, Deserialize)]
+struct Waits {
+    search: u64,
+    fetch: u64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Search,
+    Fetch,
+    /// Item and league names, loaded once a day.
+    Data,
+}
+
+impl Waits {
+    /// `everything` is for a lockout that names no kind, which covers the whole site.
+    fn block(&mut self, kind: Kind, everything: bool, until: u64) {
+        if everything || kind == Kind::Search {
+            self.search = self.search.max(until);
+        }
+        if everything || kind == Kind::Fetch {
+            self.fetch = self.fetch.max(until);
+        }
+    }
+
+    fn check(&self, kind: Kind, now: u64) -> Result<()> {
+        let until = match kind {
+            Kind::Search => self.search,
+            Kind::Fetch => self.fetch,
+            Kind::Data => 0,
+        };
+        let left = until.saturating_sub(now);
+        // More can only come from a changed clock.
+        if left == 0 || left > MAX_WAIT {
+            return Ok(());
+        }
+        let left =
+            if left < 100 { format!("{left} s") } else { format!("{} min", left.div_ceil(60)) };
+        bail!(
+            "The trade site allows no more searches for now. Try again in {left}. Searches on its website and in other price checkers count too."
+        )
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
 impl Client {
@@ -126,7 +181,13 @@ impl Client {
             // Also refuses a redirect to an unprotected address.
             .https_only(true)
             .build();
-        Self { agent: config.into(), prices: None, icons: Vec::new(), blocked_until: None }
+        Self {
+            agent: config.into(),
+            prices: None,
+            icons: Vec::new(),
+            waits: crate::load_json(WAITS_FILE),
+            recent: HashMap::new(),
+        }
     }
 
     /// Loads the league names and everything the item parser needs.
@@ -157,7 +218,7 @@ impl Client {
             return Ok(data);
         }
         let response = self.agent.get(format!("{API}/data/{what}")).call();
-        match self.read(response) {
+        match self.read(Kind::Data, response) {
             Ok(data) => {
                 if let Some(file) = &file {
                     // Failing to save only means downloading again next time.
@@ -176,10 +237,16 @@ impl Client {
     }
 
     pub fn search(&mut self, league: &str, query: &Value, unique: bool) -> Result<Results> {
-        self.check_limit()?;
+        let key = format!("{league} {query}");
+        self.recent.retain(|_, (made, _)| made.elapsed() < SEARCH_LIFETIME);
+        if let Some((_, results)) = self.recent.get(&key) {
+            crate::log!("same search as before, so the same answer");
+            return Ok(results.clone());
+        }
+        self.waits.check(Kind::Search, now())?;
         let url = format!("{API}/search/poe2/{}", encode(league));
         let response = self.agent.post(url).send_json(query);
-        let found = self.read(response)?;
+        let found = self.read(Kind::Search, response)?;
         let total = found["total"].as_u64().unwrap_or(0);
         let ids: Vec<&str> =
             found["result"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
@@ -187,15 +254,17 @@ impl Client {
         let mut shown = Vec::new();
         // Later pages matter only when uniques crowd out the first one.
         for page in ids.chunks(PAGE).take(MAX_PAGES) {
-            self.check_limit()?;
+            self.waits.check(Kind::Fetch, now())?;
             let url = format!("{API}/fetch/{}?query={id}&realm=poe2", page.join(","));
             let response = self.agent.get(url).call();
-            shown.append(&mut listings(&self.read(response)?, unique));
+            shown.append(&mut listings(&self.read(Kind::Fetch, response)?, unique));
             if shown.len() >= PAGE / 2 {
                 break;
             }
         }
-        Ok(Results { total, listings: shown })
+        let results = Results { total, listings: shown };
+        self.recent.insert(key, (Instant::now(), results.clone()));
+        Ok(results)
     }
 
     /// Currency exchange prices by item name.
@@ -325,17 +394,9 @@ impl Client {
         Ok(Icon::new(names, pixels, width as usize, height as usize))
     }
 
-    fn check_limit(&self) -> Result<()> {
-        match self.blocked_until.map(|t| t.saturating_duration_since(Instant::now())) {
-            Some(left) if !left.is_zero() => {
-                bail!("Trade site limit reached. Try again in {} s.", left.as_secs() + 1)
-            }
-            _ => Ok(()),
-        }
-    }
-
     fn read(
         &mut self,
+        kind: Kind,
         response: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>,
     ) -> Result<Value> {
         let mut response = response.context("Cannot reach the trade site")?;
@@ -345,7 +406,8 @@ impl Client {
         let mut wait = limit_wait(header("x-rate-limit-ip"), header("x-rate-limit-ip-state"));
         let status = response.status().as_u16();
         crate::log!(
-            "trade site: {status}, limit \"{}\", used \"{}\", retry after \"{}\"",
+            "trade site: {status}, {}, limit \"{}\", used \"{}\", retry after \"{}\"",
+            header("x-rate-limit-policy"),
             header("x-rate-limit-ip"),
             header("x-rate-limit-ip-state"),
             header("retry-after")
@@ -354,10 +416,14 @@ impl Client {
             wait = wait.max(header("retry-after").parse().unwrap_or(60));
         }
         if wait > 0 {
-            self.blocked_until = Some(Instant::now() + Duration::from_secs(wait.min(MAX_WAIT)));
+            let everything = status == 429 && header("x-rate-limit-policy").is_empty();
+            self.waits.block(kind, everything, now() + wait.min(MAX_WAIT));
+            if let Err(error) = crate::save_json(WAITS_FILE, &self.waits) {
+                crate::log!("cannot save the trade site's wait: {error:#}");
+            }
         }
         if status == 429 {
-            self.check_limit()?;
+            self.waits.check(kind, now())?;
         }
         let body: Result<Value, _> = response.body_mut().read_json();
         if status != 200 {
@@ -667,6 +733,20 @@ mod tests {
         assert_eq!(limit_wait(rules, "5:10:0,15:60:0"), 60);
         assert_eq!(limit_wait(rules, "6:10:60,6:60:0"), 60);
         assert_eq!(limit_wait("", ""), 0);
+    }
+
+    #[test]
+    fn counts_searches_and_fetches_apart() {
+        let mut waits = Waits::default();
+        waits.block(Kind::Search, false, 1_443);
+        assert!(waits.check(Kind::Fetch, 1_000).is_ok());
+        let message = waits.check(Kind::Search, 1_000).unwrap_err().to_string();
+        assert!(message.contains("in 8 min"), "{message}");
+        assert!(waits.check(Kind::Search, 1_443).is_ok());
+        waits.block(Kind::Fetch, true, 1_060);
+        assert!(waits.check(Kind::Fetch, 1_000).unwrap_err().to_string().contains("in 60 s"));
+        // A shorter wait does not end a longer one.
+        assert!(waits.check(Kind::Search, 1_100).is_err());
     }
 
     #[test]
