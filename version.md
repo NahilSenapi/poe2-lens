@@ -9,6 +9,10 @@ This project uses [Semantic Versioning](https://semver.org): MAJOR.MINOR.PATCH.
 While the version is 0.x, a MINOR release may also break things.
 The version number lives in `Cargo.toml`. Add an entry here for each one; `release.ps1` checks for it.
 
+## 0.5.1 (2026-12-30)
+
+- Fixed: "Open the log folder" did nothing on some PCs
+
 ## 0.5.0 (2026-12-30)
 
 - The app is now called PoE2 Lens. Its files are in a new folder, `poe2-lens`, in the app data folder

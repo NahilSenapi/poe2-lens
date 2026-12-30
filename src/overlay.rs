@@ -6,7 +6,7 @@ use crate::{
     stash,
 };
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
     thread,
@@ -262,7 +262,22 @@ pub fn already_running() -> bool {
 pub fn open_url(url: &str) {
     let url: Vec<u16> = url.encode_utf16().chain([0]).collect();
     // SAFETY: both strings are null-terminated and outlive the call.
-    unsafe { ShellExecuteW(null_mut(), w!("open"), url.as_ptr(), null(), null(), SW_SHOWNORMAL) };
+    let result = unsafe {
+        ShellExecuteW(null_mut(), w!("open"), url.as_ptr(), null(), null(), SW_SHOWNORMAL)
+    };
+    if result as usize <= 32 {
+        log!("could not open the browser: error {}", result as usize);
+    }
+}
+
+/// Opens a folder in File Explorer. Named outright, because `ShellExecuteW` finds no program for folders on some PCs.
+pub fn open_folder(dir: &Path) {
+    let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    if let Err(error) =
+        std::process::Command::new(Path::new(&windows).join("explorer.exe")).arg(dir).spawn()
+    {
+        log!("could not open the log folder: {error}");
+    }
 }
 
 /// Milliseconds since Windows started, the clock the game's log uses.

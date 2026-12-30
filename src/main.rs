@@ -1387,7 +1387,7 @@ impl App {
             if theme::key(ui, "Open the log folder").clicked()
                 && let Some(dir) = log::dir()
             {
-                overlay::open_url(&dir.display().to_string());
+                overlay::open_folder(&dir);
             }
             ui.colored_label(
                 theme::MUTED,
