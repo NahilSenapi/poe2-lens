@@ -30,6 +30,7 @@ The version number lives in `Cargo.toml`. Add an entry here for each one; `relea
 - Price checks of plain bases count the sockets and a quality above 20%, take item level 82 as enough, and compare corrupted bases only with corrupted ones
 - Waystones are compared by their three best bonuses, such as drop chance and pack size, instead of only by tier
 - Fixed: omens with a badge in the ritual window were not recognised
+- Fixed: rings, amulets and jewels in the ritual window could get the name and price of a rune or an omen, and some grey uniques were missed. Parts of a large item could show up as a rune or a ring of their own
 - Tablets are compared by their uses left and their gold bonus too, which were ignored
 - Listings far below a group of sellers who agree are greyed out as likely bait and do not count as the price. Each seller counts once
 - Fixed: a corruption bonus was searched as one of the item's own mods

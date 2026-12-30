@@ -45,6 +45,9 @@ const ALIKE: f32 = 0.83;
 const SAME: f32 = 0.8;
 /// Below this much colour, in percent of its light, a picture is grey.
 const GREY: u32 = 15;
+/// A unique that scores less than `SAME` is still right if it is this far ahead of all others.
+/// With 0.25, some rare equipment got the name of a unique.
+const AHEAD: f32 = 0.3;
 
 /// Icons are compared at this size.
 const ICON: usize = 24;
@@ -115,7 +118,12 @@ impl Icon {
         }
         let picture = Picture { width: whole.0, height: whole.1, pixels };
         let area = (0.0, 0.0, whole.0 as f32, whole.1 as f32);
-        let (color, grey) = gear_features(&picture, area, size);
+        // What fills one square is compared together with stackable items.
+        let (color, grey) = if size == (1, 1) {
+            icon_features(&picture, 0.0, 0.0, square as f32)
+        } else {
+            gear_features(&picture, area, size)
+        };
         Self { names: vec![name], size, color, grey }
     }
 }
@@ -132,6 +140,7 @@ fn over_blue([r, g, b, a]: [u8; 4], mut behind: [u8; 4]) -> [u8; 4] {
 /// The open stash tab and how many of each item it holds.
 /// `icons` may be empty; with them, a slot that shows another item than the layout says is caught.
 pub fn stash(picture: &Picture, icons: &[Icon]) -> Option<(&'static str, Vec<(String, u32)>)> {
+    let icons: Vec<_> = icons.iter().collect();
     let unit = picture.height as f32 / LAYOUT_HEIGHT;
     let (score, tab, offset) = STASH_OFFSETS
         .iter()
@@ -148,7 +157,7 @@ pub fn stash(picture: &Picture, icons: &[Icon]) -> Option<(&'static str, Vec<(St
         let y = (slot.y - slot.h / 2.0 + offset.1) * unit;
         let count = count(picture, x, y, unit, 190.0)?;
         // The game moves items to other slots between leagues.
-        let name = match identify(picture, x, y, slot.w * unit, icons, 0.05)[..] {
+        let name = match identify(picture, x, y, slot.w * unit, &icons, 0.05)[..] {
             [icon] if !icon.names.iter().any(|n| n == name) => &icon.names[0],
             _ => name,
         };
@@ -300,7 +309,9 @@ pub fn ritual<'a>(
     let left = x - cell * RITUAL_COLUMNS as f32 / 2.0;
     let top = y + cell * 2.16;
     let unit = picture.height as f32 / LAYOUT_HEIGHT;
-    let mut items = Vec::new();
+    let (small, large): (Vec<_>, Vec<_>) = uniques.iter().partition(|icon| icon.size == (1, 1));
+    let small: Vec<_> = icons.iter().chain(small).collect();
+    let mut singles = Vec::new();
     // The squares that hold something not recognised yet.
     let mut rest = HashSet::new();
     for row in 0..RITUAL_ROWS {
@@ -309,18 +320,19 @@ pub fn ritual<'a>(
             if is_dark(picture, x, y, cell) {
                 continue;
             }
-            let icons = identify(picture, x, y, cell, icons, 0.01);
-            if icons.is_empty() {
-                rest.insert((column, row));
-            } else {
+            rest.insert((column, row));
+            let icons = identify(picture, x, y, cell, &small, 0.01);
+            if !icons.is_empty() {
                 // Items the player cannot afford are drawn darker.
                 let count = count(picture, x, y, unit, 90.0).unwrap_or(1);
-                items.push(Found { icons, count, at: (column, row), size: (1, 1) });
+                singles.push(Found { icons, count, at: (column, row), size: (1, 1) });
             }
         }
     }
     let grid = Grid { left, top, cell };
-    items.extend(find_uniques(picture, grid, uniques, &mut rest));
+    // The large ones first, because a part of one can look like a rune or a ring.
+    let mut items = find_uniques(picture, grid, &large, &mut rest);
+    items.extend(singles.into_iter().filter(|single| rest.remove(&single.at)));
     let unknown = rest.len();
     crate::log!(
         "ritual: grid at {left:.0}, {top:.0}, cells of {cell:.1}; {} known, {unknown} not",
@@ -338,11 +350,11 @@ pub fn ritual<'a>(
 fn find_uniques<'a>(
     picture: &Picture,
     Grid { left, top, cell }: Grid,
-    uniques: &'a [Icon],
+    uniques: &[&'a Icon],
     rest: &mut HashSet<(usize, usize)>,
 ) -> Vec<Found<'a>> {
     let mut by_size: HashMap<_, Vec<&Icon>> = HashMap::new();
-    for icon in uniques {
+    for &icon in uniques {
         by_size.entry(icon.size).or_default().push(icon);
     }
     let squares = |(column, row), (wide, high)| {
@@ -412,8 +424,12 @@ fn unique<'a>(
     }
     let best = most(&scores);
     let alike = |a: &Icon, b: &Icon| dull && dot(&a.grey, &b.grey) >= ALIKE;
-    let found = likely(icons.iter().copied(), scores.into_iter(), 0.02, alike);
-    (best >= SAME && !found.is_empty()).then_some((best, found))
+    let found = likely(icons.iter().copied(), scores.iter().copied(), 0.02, alike);
+    let others =
+        icons.iter().zip(&scores).filter(|(a, _)| !found.iter().any(|b| std::ptr::eq(**a, *b)));
+    let next = others.map(|(_, score)| *score).fold(-1.0, f32::max);
+    // `likely` left out what scores less than 0.7.
+    (!found.is_empty() && (best >= SAME || best - next >= AHEAD)).then_some((best, found))
 }
 
 /// Skips empty cells quickly.
@@ -476,7 +492,7 @@ fn identify<'a>(
     x: f32,
     y: f32,
     size: f32,
-    icons: &'a [Icon],
+    icons: &[&'a Icon],
     margin: f32,
 ) -> Vec<&'a Icon> {
     let mut scores = vec![(-1.0f32, -1.0f32); icons.len()];
@@ -496,9 +512,9 @@ fn identify<'a>(
     // Omens of one family differ only in colour, and what the player cannot afford has none.
     if is_grey(picture, x, y, size, size) {
         let alike = |a: &Icon, b: &Icon| dot(&a.grey, &b.grey) >= ALIKE;
-        likely(icons.iter(), scores.iter().map(|s| s.1), margin, alike)
+        likely(icons.iter().copied(), scores.iter().map(|s| s.1), margin, alike)
     } else {
-        likely(icons.iter(), scores.iter().map(|s| s.0), margin, |_, _| false)
+        likely(icons.iter().copied(), scores.iter().map(|s| s.0), margin, |_, _| false)
     }
 }
 
@@ -838,6 +854,63 @@ mod tests {
         assert_eq!(found.unknown, 6);
     }
 
+    /// A ring can look somewhat like a rune. The rune must not win only because it is compared first.
+    #[test]
+    fn compares_small_uniques_with_stackable_items() {
+        let block = |i: usize, seed: usize| ((i / 64 / 8) * 8 + i % 64 / 8 + 1) * seed * 7919 % 200;
+        let ring: Vec<[u8; 4]> = (0..64 * 64).map(|i| [block(i, 3) as u8, 90, 60, 255]).collect();
+        // The same drawing with some of it changed.
+        let rune: Vec<[u8; 4]> = (0..64 * 64)
+            .map(|i| if i % 64 < 48 { ring[i] } else { [block(i, 11) as u8, 90, 60, 255] })
+            .collect();
+        let mut picture = blank(1400, 1309);
+        for (i, [r, g, b, _]) in ring.iter().copied().enumerate() {
+            picture.pixels[(248 + i / 64) * 1400 + 276 + i % 64] = [b, g, r, 0];
+        }
+        let title = Word { text: "FAVOURS".into(), x: 560.0, y: 100.0, width: 200.0, height: 20.0 };
+        let icons = [Icon::new(vec!["rune".into()], &rune, 64, 64)];
+        let uniques = [Icon::gear("ring".into(), (1, 1), &ring, 64)];
+        let name = |uniques: &[Icon]| {
+            let words = [Word { text: title.text.clone(), ..title }];
+            ritual(&picture, &words, &icons, uniques).unwrap().items[0].icons[0].names[0].clone()
+        };
+        assert_eq!(name(&[]), "rune");
+        assert_eq!(name(&uniques), "ring");
+    }
+
+    /// The game's colours differ a bit from the picture's. That is fine if nothing else comes close.
+    /// And a part of something big can look like a ring or a rune.
+    #[test]
+    fn finds_a_changed_unique_and_nothing_small_on_it() {
+        let block = |i: usize, seed: usize| {
+            (((i / 128 / 16) * 8 + i % 128 / 16 + 1) * seed * 7919 % 200) as u8
+        };
+        let art = |seed: usize| -> Vec<[u8; 4]> {
+            (0..128 * 128).map(|i| [block(i, seed), 90, 60, 255]).collect()
+        };
+        let helmet = art(3);
+        let part = |left: usize| -> Vec<_> {
+            (0..64 * 64).map(|i| helmet[(i / 64 + 64) * 128 + left + i % 64]).collect()
+        };
+        let mut picture = blank(1400, 1309);
+        for (i, [r, g, b, _]) in helmet.iter().copied().enumerate() {
+            let r = if i / 128 < 40 { block(i, 11) } else { r };
+            picture.pixels[(248 + i / 128) * 1400 + 276 + i % 128] = [b, g, r, 0];
+        }
+        let title = Word { text: "FAVOURS".into(), x: 560.0, y: 100.0, width: 200.0, height: 20.0 };
+        let gear = |name: &str, art: &[[u8; 4]]| Icon::gear(name.into(), (2, 2), art, 128);
+        let uniques = [
+            gear("helmet", &helmet),
+            gear("other", &art(7)),
+            Icon::gear("ring".into(), (1, 1), &part(0), 64),
+        ];
+        let icons = [Icon::new(vec!["rune".into()], &part(64), 64, 64)];
+        let found = ritual(&picture, &[title], &icons, &uniques).unwrap();
+        let names: Vec<_> = found.items.iter().map(|i| (&*i.icons[0].names[0], i.at)).collect();
+        assert_eq!(names, [("helmet", (0, 0))]);
+        assert_eq!(found.unknown, 0);
+    }
+
     /// Omens come in families: one drawing in several colours. What the player cannot afford is
     /// drawn grey, so then it can be any of them.
     #[test]
@@ -857,10 +930,11 @@ mod tests {
             for (pixel, [r, g, b, _]) in picture.pixels.iter_mut().zip(art) {
                 *pixel = [*b, *g, *r, 0];
             }
-            let mut names: Vec<_> = identify(&picture, 0.0, 0.0, 64.0, &icons, 0.01)
-                .iter()
-                .map(|icon| icon.names[0].as_str())
-                .collect();
+            let mut names: Vec<_> =
+                identify(&picture, 0.0, 0.0, 64.0, &icons.iter().collect::<Vec<_>>(), 0.01)
+                    .iter()
+                    .map(|icon| icon.names[0].as_str())
+                    .collect();
             names.sort();
             names
         };
