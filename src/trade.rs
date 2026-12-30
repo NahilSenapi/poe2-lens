@@ -1,14 +1,14 @@
 //! The trade site's API: building searches, running them, and staying inside its limits.
 use crate::{
     castles::{self, Castle},
-    item::{Db, Item},
+    item::{Db, Item, Mod, SOCKETS, Total},
     scan::Icon,
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -20,6 +20,17 @@ const CASTLES: &str = "https://web.poecdn.com/api/endgame-castles";
 const WIKI: &str = "https://www.poe2wiki.net/wiki/Special:Search";
 const RELEASES: &str = "https://api.github.com/repos/NahilSenapi/poe2-lens/releases/latest";
 const NINJA: &str = "https://poe.ninja/poe2/api/economy/exchange/current/overview";
+const NINJA_ITEMS: &str = "https://poe.ninja/poe2/api/economy/stash/current/item/overview";
+const UNIQUE_CATEGORIES: [&str; 8] = [
+    "UniqueWeapons",
+    "UniqueArmours",
+    "UniqueAccessories",
+    "UniqueJewels",
+    "UniqueFlasks",
+    "UniqueCharms",
+    "UniqueTablets",
+    "UniqueSanctumRelics",
+];
 const PICTURES: &str = "https://assets.poe.ninja/";
 /// poe.ninja refreshes PoE 2 prices about once an hour.
 pub const PRICE_LIFETIME: Duration = Duration::from_secs(60 * 60);
@@ -54,14 +65,19 @@ const WAITS_FILE: &str = "trade-waits.json";
 /// Most listings one fetch may ask for.
 const PAGE: usize = 10;
 const MAX_PAGES: usize = 3;
-/// Highest query cost accepted without a login. Costs below were measured, they are not documented.
-pub const MAX_COST: usize = 50;
+/// Highest query cost seen accepted without a login. Costs below were measured, they are not
+/// documented.
+pub const MAX_COST: usize = 65;
+/// For the app's own choice of a rare item's mods. With more of them hardly anything matches.
+const USUAL_COST: usize = 50;
 
 #[derive(Clone)]
 pub struct Listing {
     pub price: String,
     pub item_level: u64,
     pub listed: String,
+    /// So far below the others that it is most likely there to mislead.
+    pub bait: bool,
 }
 
 #[derive(Clone)]
@@ -126,10 +142,18 @@ pub struct Prices {
     pub pictures: HashMap<String, String>,
 }
 
+pub struct Uniques {
+    league: String,
+    loaded: Instant,
+    pub by_name: HashMap<String, ExchangePrice>,
+    pub icons: Vec<Icon>,
+}
+
 pub struct Client {
     agent: ureq::Agent,
     prices: Option<Prices>,
     icons: Vec<Icon>,
+    uniques: Option<Uniques>,
     waits: Waits,
     recent: HashMap<String, (Instant, Results)>,
 }
@@ -207,6 +231,7 @@ impl Client {
             agent: agent(),
             prices: None,
             icons: Vec::new(),
+            uniques: None,
             waits: crate::load_json(WAITS_FILE),
             recent: HashMap::new(),
         }
@@ -274,15 +299,20 @@ impl Client {
             found["result"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         let id = found["id"].as_str().context("The trade site sent no search id")?;
         let mut shown = Vec::new();
-        // Later pages matter only when uniques crowd out the first one.
+        let mut sellers = HashSet::new();
+        // Later pages matter only when uniques or one seller crowd out the first one.
         for page in ids.chunks(PAGE).take(MAX_PAGES) {
             self.waits.check(Kind::Fetch, now())?;
             let url = format!("{API}/fetch/{}?query={id}&realm=poe2", page.join(","));
             let response = self.agent.get(url).call();
-            shown.append(&mut listings(&self.read(Kind::Fetch, response)?, unique));
+            shown.append(&mut listings(&self.read(Kind::Fetch, response)?, unique, &mut sellers));
             if shown.len() >= PAGE / 2 {
                 break;
             }
+        }
+        let prices = self.prices.as_ref().filter(|prices| prices.league == league);
+        if let Some(values) = values(&shown, prices.map(|prices| &prices.by_name)) {
+            shown.iter_mut().take(baits(&values)).for_each(|listing| listing.bait = true);
         }
         let results = Results { total, listings: shown };
         self.recent.insert(key, (Instant::now(), results.clone()));
@@ -382,26 +412,54 @@ impl Client {
             }
             let names: Vec<_> = names.into_iter().collect();
             let (client, dir) = (&*self, &dir);
-            // One after the other would take most of a minute the first time.
-            let parts: Vec<Result<Vec<Icon>>> = std::thread::scope(|scope| {
-                let threads: Vec<_> = names
-                    .chunks(names.len().div_ceil(DOWNLOADS))
-                    .map(|part| {
-                        let load = |(image, names): &(&str, Vec<String>)| {
-                            client.icon(dir, image, names.clone())
-                        };
-                        scope.spawn(move || nearly_all(part.iter().map(load)))
-                    })
-                    .collect();
-                threads.into_iter().map(|t| t.join().expect("no panics in icon")).collect()
-            });
+            let load = |(image, names): &(&str, Vec<String>)| {
+                let (pixels, width, height) = client.picture(dir, image)?;
+                Ok(Icon::new(names.clone(), &pixels, width, height))
+            };
+            let icons = in_parts(&names, load)?;
             crate::log!("item pictures: {} addresses", names.len());
-            self.icons = parts.into_iter().collect::<Result<Vec<_>>>()?.concat();
+            self.icons = icons;
         }
         Ok(&self.icons)
     }
 
-    fn icon(&self, dir: &Path, image: &str, names: Vec<String>) -> Result<Icon> {
+    /// Unique items by picture, and what they cost. The pictures are downloaded once.
+    pub fn uniques(&mut self, league: &str) -> Result<&Uniques> {
+        let fresh = |u: &Uniques| u.league == league && u.loaded.elapsed() < PRICE_LIFETIME;
+        if !self.uniques.as_ref().is_some_and(fresh) {
+            let dir = crate::data_dir().context("Windows gave no folder for app data")?;
+            let dir = dir.join("icons");
+            std::fs::create_dir_all(&dir)?;
+            let client = &*self;
+            let lists = in_parts(&UNIQUE_CATEGORIES, |category| {
+                let url = format!("{NINJA_ITEMS}?league={}&type={category}", encode(league));
+                let mut response =
+                    client.agent.get(url).call().context("Cannot reach poe.ninja for uniques")?;
+                if response.status() != 200 {
+                    bail!("poe.ninja error {}", response.status().as_u16());
+                }
+                Ok(read_uniques(&response.body_mut().read_json()?))
+            })?;
+            let mut by_name = HashMap::new();
+            let mut images = Vec::new();
+            for (name, (image, price)) in lists.into_iter().flatten() {
+                images.push((name.clone(), image));
+                by_name.insert(name, price);
+            }
+            let icons = in_parts(&images, |(name, image)| {
+                let (pixels, width, _) = client.picture(&dir, image)?;
+                let size = squares(image).context("No size in a picture's address")?;
+                Ok(Icon::gear(name.clone(), size, &pixels, width))
+            })?;
+            crate::log!("uniques: {} for {league}", icons.len());
+            let (league, loaded) = (league.to_owned(), Instant::now());
+            self.uniques = Some(Uniques { league, loaded, by_name, icons });
+        }
+        Ok(self.uniques.as_ref().expect("loaded above"))
+    }
+
+    /// An item's picture and its width and height, from the disk if it was downloaded before.
+    fn picture(&self, dir: &Path, image: &str) -> Result<(Vec<[u8; 4]>, usize, usize)> {
         let file = dir.join(icon_file(image));
         let saved =
             std::fs::read(&file).ok().and_then(|bytes| image::load_from_memory(&bytes).ok());
@@ -425,8 +483,8 @@ impl Client {
         };
         let picture = picture.into_rgba8();
         let (width, height) = picture.dimensions();
-        let pixels = picture.as_raw().as_chunks().0;
-        Ok(Icon::new(names, pixels, width as usize, height as usize))
+        let pixels = picture.as_raw().as_chunks().0.to_vec();
+        Ok((pixels, width as usize, height as usize))
     }
 
     fn read(
@@ -539,6 +597,78 @@ fn read_pictures(overview: &Value, by_name: &mut HashMap<String, String>) {
     }));
 }
 
+/// How many squares an item covers. Its picture's address has that as JSON in base64.
+fn squares(image: &str) -> Option<(usize, usize)> {
+    let coded = image.strip_prefix("/gen/image/")?.split('/').next()?;
+    let (mut bits, mut count, mut bytes) = (0u32, 0, Vec::new());
+    for c in coded.bytes().filter(|c| *c != b'=') {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        bits = (bits << 6 | u32::from(value)) & 0xFFFF;
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            bytes.push((bits >> count) as u8);
+        }
+    }
+    let values: Value = serde_json::from_slice(&bytes).ok()?;
+    let side = |key: &str| {
+        // The largest item is 2 by 4; more would not fit the ritual window.
+        values[2][key].as_u64().filter(|side| (1..=4).contains(side)).map(|side| side as usize)
+    };
+    Some((side("w")?, side("h")?))
+}
+
+/// By name: the address of its picture and its price.
+fn read_uniques(overview: &Value) -> HashMap<String, (String, ExchangePrice)> {
+    let core = &overview["core"];
+    let rate = |currency: &str| {
+        if core["primary"] == currency { Some(1.0) } else { core["rates"][currency].as_f64() }
+    };
+    let mut found: HashMap<String, (String, ExchangePrice, u64)> = HashMap::new();
+    let (Some(divine), Some(exalted)) = (rate("divine"), rate("exalted")) else {
+        return HashMap::new();
+    };
+    for line in overview["lines"].as_array().into_iter().flatten() {
+        // Never an address of someone else, whatever the answer says.
+        let image = line["icon"].as_str().and_then(|address| address.strip_prefix(IMAGES));
+        let (Some(name), Some(image), Some(value)) =
+            (line["name"].as_str(), image, line["primaryValue"].as_f64())
+        else {
+            continue;
+        };
+        if line["corrupted"] == true {
+            continue;
+        }
+        let price = ExchangePrice { divine: value * divine, exalted: value * exalted };
+        let sellers = line["listingCount"].as_u64().unwrap_or(0);
+        // The version that most are selling. A few were improved, and look the same.
+        if found.get(name).is_none_or(|(.., most)| sellers > *most) {
+            found.insert(name.to_owned(), (image.to_owned(), price, sellers));
+        }
+    }
+    found.into_iter().map(|(name, (image, price, _))| (name, (image, price))).collect()
+}
+
+/// Loads several at a time: one after the other would take most of a minute.
+fn in_parts<A: Sync, T: Send>(all: &[A], load: impl Fn(&A) -> Result<T> + Sync) -> Result<Vec<T>> {
+    let parts: Vec<Result<Vec<T>>> = std::thread::scope(|scope| {
+        let load = &load;
+        let threads: Vec<_> = all
+            .chunks(all.len().div_ceil(DOWNLOADS).max(1))
+            .map(|part| scope.spawn(move || nearly_all(part.iter().map(load))))
+            .collect();
+        threads.into_iter().map(|t| t.join().expect("no panics in loading")).collect()
+    });
+    Ok(parts.into_iter().collect::<Result<Vec<_>>>()?.into_iter().flatten().collect())
+}
+
 /// Leaves out what failed, up to `SPARE` of them.
 fn nearly_all<T>(results: impl Iterator<Item = Result<T>>) -> Result<Vec<T>> {
     let mut missing = 0;
@@ -574,19 +704,25 @@ fn limit_wait(rules: &str, state: &str) -> u64 {
         .unwrap_or(0)
 }
 
-fn listings(fetched: &Value, unique: bool) -> Vec<Listing> {
+/// Only the cheapest listing of each seller, so that nobody can fill the list alone.
+fn listings(fetched: &Value, unique: bool, sellers: &mut HashSet<String>) -> Vec<Listing> {
     fetched["result"]
         .as_array()
         .into_iter()
         .flatten()
         // Uniques share base types with rares. Asking the site to exclude them would cost a mod filter.
         .filter(|entry| unique || entry["item"]["rarity"] != "Unique")
+        .filter(|entry| {
+            let seller = entry["listing"]["account"]["name"].as_str();
+            seller.is_none_or(|seller| sellers.insert(seller.to_owned()))
+        })
         .filter_map(|entry| {
             let price = &entry["listing"]["price"];
             Some(Listing {
                 price: format!("{} {}", price["amount"].as_f64()?, price["currency"].as_str()?),
                 item_level: entry["item"]["ilvl"].as_u64().unwrap_or(0),
                 listed: entry["listing"]["indexed"].as_str()?.get(..10)?.to_owned(),
+                bait: false,
             })
         })
         .collect()
@@ -613,20 +749,28 @@ pub fn query(item: &Item, tolerance: f64) -> Value {
     if let Some(level) = item_level_filter(item) {
         query["filters"]["type_filters"]["filters"]["ilvl"] = json!({ "min": level });
     }
+    if let Some(quality) = quality_filter(item, tolerance) {
+        query["filters"]["type_filters"]["filters"]["quality"] = json!({ "min": quality });
+    }
+    if is_base(item) && item.corrupted {
+        query["filters"]["misc_filters"]["filters"]["corrupted"] = json!({ "option": "true" });
+    }
     if let Some(level) = item.gem_level {
         query["filters"]["misc_filters"]["filters"]["gem_level"] = json!({ "min": level });
     }
 
     let limit = |value: f64| (value * tolerance * 100.0).round() / 100.0;
     for total in item.totals.iter().filter(|t| t.selected) {
-        query["filters"]["equipment_filters"]["filters"][total.id] =
-            json!({ "min": limit(total.value) });
+        let group = if total.id.starts_with("map_") { "map_filters" } else { "equipment_filters" };
+        // Half a socket less is a whole one.
+        let least = if total.id == SOCKETS { total.value } else { limit(total.value) };
+        query["filters"][group]["filters"][total.id] = json!({ "min": least });
     }
 
     let mut all = Vec::new();
     let mut groups = Vec::new();
     for m in item.mods.iter().filter(|m| m.selected) {
-        let value = match m.value.map(limit) {
+        let value = match m.value.map(|value| if counts_uses(m) { value } else { limit(value) }) {
             Some(limit) if limit < 0.0 => json!({ "max": limit }),
             Some(limit) => json!({ "min": limit }),
             None => json!({}),
@@ -656,18 +800,37 @@ fn rarity_filter(item: &Item) -> Option<&'static str> {
     }
 }
 
-/// A plain base is worth its item level; on anything else the mods matter more.
+/// Something to craft on, worth what its maker can get out of it. On anything else the mods matter
+/// more.
+fn is_base(item: &Item) -> bool {
+    item.rarity == "Normal" && item.category.is_some()
+}
+
+/// A tablet with fewer uses left is worth less.
+fn counts_uses(m: &Mod) -> bool {
+    m.text.ends_with("remaining")
+}
+
 fn item_level_filter(item: &Item) -> Option<u32> {
-    item.item_level.filter(|_| item.rarity == "Normal")
+    /// Unlocks the best tier of every mod.
+    const ENOUGH: u32 = 82;
+    item.item_level.filter(|_| is_base(item)).map(|level| level.min(ENOUGH))
+}
+
+/// Anyone can raise quality to 20%, but only a few bases drop with more.
+fn quality_filter(item: &Item, tolerance: f64) -> Option<u32> {
+    let quality = item.quality.filter(|quality| is_base(item) && *quality > 20)?;
+    Some(((f64::from(quality) * tolerance) as u32).max(21))
 }
 
 pub fn cost(item: &Item) -> usize {
     let mut cost = if item.exact_base { 15 } else { 25 };
-    if item.rarity == "Unique" {
+    if item.rarity == "Unique" || item.is_waystone() {
         cost += 5;
     }
-    let type_filters =
-        usize::from(rarity_filter(item).is_some()) + usize::from(item_level_filter(item).is_some());
+    let type_filters = usize::from(rarity_filter(item).is_some())
+        + usize::from(item_level_filter(item).is_some())
+        + usize::from(quality_filter(item, 1.0).is_some());
     let totals = item.totals.iter().filter(|t| t.selected).count();
     if totals > 0 {
         let first = item.exact_base && type_filters == 0;
@@ -676,7 +839,7 @@ pub fn cost(item: &Item) -> usize {
     if type_filters > 0 {
         cost += 5 * type_filters + if item.exact_base { 10 } else { 0 };
     }
-    if item.gem_level.is_some() {
+    if item.gem_level.is_some() || (is_base(item) && item.corrupted) {
         cost += 15;
     }
     let selected = || item.mods.iter().filter(|m| m.selected);
@@ -688,42 +851,152 @@ pub fn cost(item: &Item) -> usize {
         .sum::<usize>()
 }
 
-/// Selects the mods that usually decide the price, as many as fit in a search without login.
+/// Selects what usually decides the price, as much as fits in a search without login.
 pub fn select_defaults(item: &mut Item) {
-    // Waystones are priced by tier; their mods are drawbacks.
-    if item.rarity == "Unique" || item.base.starts_with("Waystone") {
+    if item.is_waystone() {
+        // Bought for what it is best at. Its mods are drawbacks.
+        let mut best: Vec<_> = item.totals.iter_mut().collect();
+        best.sort_by(|a, b| strength(b).total_cmp(&strength(a)));
+        best.into_iter().take(3).for_each(|total| total.selected = true);
         return;
     }
-    const VALUABLE: [&str; 8] = [
+    const VALUABLE: [&str; 12] = [
         "Level of all",
         "Movement Speed",
         "maximum Life",
         "Physical Damage",
         "to Spirit",
+        "Damage as Extra",
+        "Spell Damage",
         "Resistance",
         "Energy Shield",
         "Critical",
+        "Cast Speed",
+        "Rarity of Items",
     ];
-    let rank =
-        |text: &str| VALUABLE.iter().position(|v| text.contains(v)).unwrap_or(VALUABLE.len());
-    let mut order: Vec<usize> = (0..item.mods.len())
-        .filter(|&i| item.mods[i].ids.first().is_some_and(|id| id.starts_with("explicit.")))
+    const WORTHLESS: [&str; 6] = [
+        "Attribute Requirements",
+        "per enemy killed",
+        "Light Radius",
+        "Stun Threshold",
+        "Thorns",
+        "to Accuracy Rating",
+    ];
+    let unique = item.rarity == "Unique";
+    // What the owner added comes after the item's own mods. A unique's own are on every copy.
+    let rank = |m: &Mod| {
+        let position = |list: &[&str]| list.iter().position(|word| m.text.contains(word));
+        match m.ids.first()?.split('.').next()? {
+            "implicit" if counts_uses(m) => Some(0),
+            "explicit" if unique => None,
+            "explicit" if position(&WORTHLESS).is_some() => Some(VALUABLE.len() + 1),
+            "explicit" => Some(position(&VALUABLE).unwrap_or(VALUABLE.len())),
+            "enchant" => Some(VALUABLE.len() + 2),
+            "rune" => Some(VALUABLE.len() + 3),
+            _ => None,
+        }
+    };
+    // "S1" is better than "S3".
+    let tier = |m: &Mod| m.tier.as_ref().and_then(|tier| tier.get(1..)?.parse().ok());
+    let mut order: Vec<(usize, u32, usize)> = (item.mods.iter().enumerate())
+        .filter_map(|(i, m)| Some((rank(m)?, tier(m).unwrap_or(u32::MAX), i)))
         .collect();
-    order.sort_by_key(|&i| rank(&item.mods[i].text));
-    if let Some(dps) = item.totals.iter_mut().find(|t| t.id == "dps") {
+    order.sort_unstable();
+    let varies = matches!(item.rarity.as_str(), "Magic" | "Rare");
+    if let Some(dps) = item.totals.iter_mut().find(|t| t.id == "dps" && varies) {
         dps.selected = true;
         // Already part of the damage per second.
         let counted = |text: &str| {
             text.contains("Attack Speed") || (text.contains("Damage") && !text.contains("Critical"))
         };
-        order.retain(|&i| !counted(&item.mods[i].text));
+        order.retain(|&(.., i)| !counted(&item.mods[i].text));
     }
-    for i in order {
+    let most = if varies { USUAL_COST } else { MAX_COST };
+    for (.., i) in order {
         item.mods[i].selected = true;
-        if cost(item) > MAX_COST {
+        if cost(item) > most {
             item.mods[i].selected = false;
         }
     }
+    if let Some(i) = item.totals.iter().position(|t| t.id == SOCKETS) {
+        item.totals[i].selected = true;
+        if cost(item) > most {
+            item.totals[i].selected = false;
+        }
+    }
+}
+
+/// A waystone's bonus against a usual one, from 20 listings of tier 15 on 2026-12-30.
+fn strength(total: &Total) -> f64 {
+    total.value
+        / match total.id {
+            "map_iir" => 30.0,
+            "map_packsize" => 18.0,
+            "map_rare_monsters" => 22.0,
+            "map_magic_monsters" => 17.0,
+            _ => 88.0,
+        }
+}
+
+/// Takes runes, corruption bonuses and sockets out of the search. Returns false if none were in it.
+pub fn leave_out_added(item: &mut Item) -> bool {
+    let added =
+        |m: &Mod| m.ids.iter().any(|id| id.starts_with("rune.") || id.starts_with("enchant."));
+    let mods = item.mods.iter_mut().filter(|m| added(m)).map(|m| &mut m.selected);
+    let sockets = item.totals.iter_mut().filter(|t| t.id == SOCKETS).map(|t| &mut t.selected);
+    let mut any = false;
+    for selected in mods.chain(sockets) {
+        any |= std::mem::take(selected);
+    }
+    any
+}
+
+/// How many of the cheapest listings look like bait: far below a group of sellers who agree.
+fn baits(values: &[f64]) -> usize {
+    /// Were it more, they would be the usual price.
+    const MOST: usize = 3;
+    let bait = |&count: &usize| {
+        let Some(&[first, _, third]) = values.get(count..count + 3) else { return false };
+        first > 2.0 * values[count - 1] && third <= 1.5 * first
+    };
+    (1..=MOST).rev().find(bait).unwrap_or(0)
+}
+
+/// What listings ask, in exalted orbs. Without exchange prices, only listings in one currency can
+/// be compared.
+fn values(listings: &[Listing], prices: Option<&HashMap<String, Quote>>) -> Option<Vec<f64>> {
+    let split = |listing: &Listing| {
+        let (amount, currency) = listing.price.split_once(' ')?;
+        Some((amount.parse::<f64>().ok()?, currency.to_owned()))
+    };
+    let asked: Vec<_> = listings.iter().map(split).collect::<Option<_>>()?;
+    if asked.windows(2).all(|pair| pair[0].1 == pair[1].1) {
+        return Some(asked.into_iter().map(|(amount, _)| amount).collect());
+    }
+    listings.iter().map(|listing| Some(worth(&listing.price, prices?)?.exalted)).collect()
+}
+
+/// What a listing's price, like "5 chaos", comes to.
+pub fn worth(price: &str, prices: &HashMap<String, Quote>) -> Option<ExchangePrice> {
+    let (amount, currency) = price.split_once(' ')?;
+    let name = match currency {
+        "exalted" => "Exalted Orb",
+        "transmute" => "Orb of Transmutation",
+        "aug" => "Orb of Augmentation",
+        "alch" => "Orb of Alchemy",
+        "chance" => "Orb of Chance",
+        "chaos" => "Chaos Orb",
+        "vaal" => "Vaal Orb",
+        "regal" => "Regal Orb",
+        "divine" => "Divine Orb",
+        "annul" => "Orb of Annulment",
+        "mirror" => "Mirror of Kalandra",
+        _ => return None,
+    };
+    let amount = amount.parse::<f64>().ok()?;
+    let divine = prices.get("Divine Orb")?.price.exalted;
+    let exalted = if currency == "exalted" { 1.0 } else { prices.get(name)?.price.exalted };
+    Some(ExchangePrice { divine: amount * exalted / divine, exalted: amount * exalted })
 }
 
 /// The same search on the website, where the user's own login lifts the cost limit.
@@ -759,7 +1032,7 @@ mod tests {
             10% increased Attack Speed\n20% reduced Attribute Requirements\n+12% to Fire Resistance\n+100 to maximum Life";
         let mut item = parse(text, &db()).unwrap();
         select_defaults(&mut item);
-        assert_eq!(cost(&item), MAX_COST);
+        assert_eq!(cost(&item), USUAL_COST);
         let q = query(&item, 0.9);
         assert_eq!(
             q["query"]["filters"]["type_filters"]["filters"]["category"]["option"],
@@ -771,7 +1044,14 @@ mod tests {
         item.mods[1].selected = true;
         let q = query(&item, 0.9);
         assert_eq!(q["query"]["stats"][0]["filters"][1]["value"], json!({ "max": -18.0 }));
-        assert!(cost(&item) > MAX_COST);
+        // Six mods on a category, as many as the site was seen to take.
+        assert_eq!(cost(&item), 55);
+        for _ in 0..2 {
+            let ids = vec!["explicit.life".to_owned()];
+            let text = String::new();
+            item.mods.push(Mod { text, ids, value: None, tier: None, selected: true });
+        }
+        assert_eq!(cost(&item), MAX_COST);
     }
 
     #[test]
@@ -797,6 +1077,204 @@ mod tests {
             item.totals.push(crate::item::Total { label: "", id, value: 1.0, selected: true });
         }
         assert_eq!(cost(&item), 40);
+    }
+
+    #[test]
+    fn searches_for_what_was_added_to_a_unique() {
+        let text = |sockets: &str| {
+            format!(
+                "Item Class: Two Hand Maces\nRarity: Unique\nX\nTemple Maul\n--------\n{sockets}\
+                 Item Level: 65\n--------\n{{ Corruption Enhancement \u{2014} Damage }}\n\
+                 22(15-25)% increased Physical Damage\n--------\n+30 to maximum Life (rune)\n--------\n\
+                 {{ Unique Modifier }}\n+12% to Fire Resistance\n--------\nTwice Corrupted"
+            )
+        };
+        let mut item = parse(&text("Sockets: S S \n--------\n"), &db()).unwrap();
+        select_defaults(&mut item);
+        let q = query(&item, 0.9);
+        assert_eq!(
+            q["query"]["stats"][0]["filters"],
+            json!([
+                { "id": "enchant.phys", "value": { "min": 19.8 } },
+                { "id": "rune.life", "value": { "min": 27.0 } },
+            ])
+        );
+        assert!(cost(&item) <= MAX_COST);
+        // Sold by nobody: the price without them.
+        assert!(leave_out_added(&mut item));
+        assert_eq!(query(&item, 0.9)["query"]["stats"], json!([]));
+        assert!(!leave_out_added(&mut item));
+
+        // Every plain base of a kind does the same damage.
+        let plain = "Item Class: Two Hand Maces\nRarity: Normal\nTemple Maul\n--------\nPhysical Damage: 90-110\n\
+            Attacks per Second: 1.50\n--------\nSockets: S \n--------\nItem Level: 82\n";
+        let mut item = parse(plain, &db()).unwrap();
+        select_defaults(&mut item);
+        let filters = &query(&item, 0.9)["query"]["filters"];
+        assert_eq!(
+            filters["equipment_filters"]["filters"],
+            json!({ "rune_sockets": { "min": 1.0 } })
+        );
+        assert_eq!(filters["type_filters"]["filters"]["ilvl"], json!({ "min": 82 }));
+
+        // Sockets are whole: a lower share of rolls does not accept fewer.
+        let empty = "Item Class: Two Hand Maces\nRarity: Unique\nX\nTemple Maul\n--------\nSockets: S S \n--------\nItem Level: 65\n";
+        let mut item = parse(empty, &db()).unwrap();
+        select_defaults(&mut item);
+        let q = query(&item, 0.5);
+        assert_eq!(
+            q["query"]["filters"]["equipment_filters"]["filters"],
+            json!({ "rune_sockets": { "min": 2.0 } })
+        );
+    }
+
+    #[test]
+    fn prices_valuable_bases() {
+        let filters = |quality: u32, level: u32, end: &str| {
+            let text = format!(
+                "Item Class: Two Hand Maces\nRarity: Normal\nTemple Maul\n--------\nQuality: +{quality}% (augmented)\n\
+                 --------\nSockets: S S \n--------\nItem Level: {level}\n{end}"
+            );
+            let mut item = parse(&text, &db()).unwrap();
+            select_defaults(&mut item);
+            assert!(cost(&item) <= MAX_COST);
+            query(&item, 0.9)["query"]["filters"].clone()
+        };
+        let sockets = json!({ "filters": { "rune_sockets": { "min": 2.0 } } });
+        // More than anyone can add, and an item level that unlocks nothing new.
+        let exceptional = filters(28, 84, "");
+        assert_eq!(
+            exceptional["type_filters"]["filters"],
+            json!({ "rarity": { "option": "normal" }, "ilvl": { "min": 82 }, "quality": { "min": 25 } })
+        );
+        assert_eq!(exceptional["equipment_filters"], sockets);
+        assert_eq!(exceptional["misc_filters"], Value::Null);
+        // Never down to a quality that everyone can reach.
+        assert_eq!(filters(21, 79, "")["type_filters"]["filters"]["quality"]["min"], 21);
+        let usual = filters(20, 79, "");
+        assert_eq!(
+            usual["type_filters"]["filters"],
+            json!({ "rarity": { "option": "normal" }, "ilvl": { "min": 79 } })
+        );
+        // Nothing can be crafted on it any more.
+        let corrupted = filters(0, 82, "--------\nCorrupted");
+        assert_eq!(
+            corrupted["misc_filters"]["filters"],
+            json!({ "corrupted": { "option": "true" } })
+        );
+    }
+
+    #[test]
+    fn prefers_good_mods_of_a_rare() {
+        let text = "Item Class: Wands\nRarity: Rare\nX\nY\n--------\nItem Level: 81\n--------\n\
+            { Suffix Modifier \"a\" (Tier: 2) }\n30% reduced Attribute Requirements\n\
+            { Suffix Modifier \"b\" (Tier: 4) }\n+5 to Strength\n\
+            { Suffix Modifier \"c\" (Tier: 1) }\n+2 to maximum number of Elemental Infusions\n\
+            { Prefix Modifier \"d\" (Tier: 2) }\n+100 to maximum Life";
+        let mut item = parse(text, &db()).unwrap();
+        select_defaults(&mut item);
+        let selected: Vec<_> = item.mods.iter().map(|m| m.selected).collect();
+        assert_eq!(selected, [false, true, true, true]);
+    }
+
+    #[test]
+    fn searches_waystones_for_their_best_bonuses() {
+        let text = "Item Class: Waystones\nRarity: Rare\nX\nWaystone (Tier 16)\n--------\n\
+            Item Rarity: +12% (augmented)\nPack Size: +24% (augmented)\nMonster Rarity: +18% (augmented)\n\
+            Monster Effectiveness: +15% (augmented)\nWaystone Drop Chance: +90% (augmented)\n--------\nItem Level: 80\n";
+        let mut item = parse(text, &db()).unwrap();
+        select_defaults(&mut item);
+        let q = query(&item, 0.5);
+        assert_eq!(
+            q["query"]["filters"],
+            json!({ "map_filters": { "filters": {
+                "map_packsize": { "min": 12.0 },
+                "map_magic_monsters": { "min": 7.5 },
+                "map_bonus": { "min": 45.0 },
+            } } })
+        );
+        assert_eq!(q["query"]["type"], "Waystone (Tier 16)");
+        // What the site charged.
+        assert_eq!(cost(&item), 45);
+    }
+
+    #[test]
+    fn reads_the_size_of_a_unique() {
+        let coded = "WzI1LDE0LHsiZiI6IjJESXRlbXMvQXJtb3Vycy9Cb2R5QXJtb3Vycy9VbmlxdWVzL1BpbGdyaW1zSW1hZ2UiLCJ3IjoyLCJoIjozLCJzY2FsZSI6MSwicmVhbG0iOiJwb2UyIn1d";
+        let image = format!("/gen/image/{coded}/69db95b9aa/PilgrimsImage.png");
+        assert_eq!(squares(&image), Some((2, 3)));
+        assert_eq!(squares("/gen/image/%%/x.png"), None);
+    }
+
+    #[test]
+    fn reads_the_prices_of_uniques() {
+        let line = |name: &str, base: &str, value: f64, sellers: u64| {
+            json!({ "name": name, "baseType": base, "primaryValue": value, "corrupted": false,
+                "listingCount": sellers, "icon": format!("{IMAGES}/gen/{name}.png") })
+        };
+        let mut foreign = line("Foreign", "Belt", 1.0, 1);
+        foreign["icon"] = json!("https://example.com/x.png");
+        let overview = json!({
+            "core": { "primary": "divine", "rates": { "exalted": 300.0 } },
+            "lines": [
+                line("Waistgate", "Runemastered Heavy Belt", 1.0, 98),
+                line("Waistgate", "Heavy Belt", 0.01, 9988),
+                line("Svalinn", "Tower Shield", 2.0, 5),
+                foreign,
+            ],
+        });
+        let found = read_uniques(&overview);
+        let price = |divine: f64, exalted: f64| ExchangePrice { divine, exalted };
+        assert_eq!(found["Waistgate"], ("/gen/Waistgate.png".into(), price(0.01, 3.0)));
+        assert_eq!(found["Svalinn"].1, price(2.0, 600.0));
+        assert_eq!(found.len(), 2);
+    }
+
+    #[test]
+    fn searches_tablets_with_their_uses() {
+        let text = "Item Class: Tablet\nRarity: Rare\nX\nOverseer Tablet\n--------\nItem Level: 83\n--------\n\
+            { Implicit Modifier }\nEmpowers the Map Boss of a Map\n10 uses remaining\n--------\n\
+            { Prefix Modifier \"Bountiful\" (Tier: 1) }\n25(25-35)% increased Gold found in Map\n";
+        let mut item = parse(text, &db()).unwrap();
+        select_defaults(&mut item);
+        // One that was used is worth less, however close.
+        assert_eq!(
+            query(&item, 0.8)["query"]["stats"],
+            json!([{ "type": "and", "filters": [
+                { "id": "implicit.boss", "value": { "min": 10.0 } },
+                { "id": "explicit.gold", "value": { "min": 20.0 } },
+            ] }])
+        );
+    }
+
+    #[test]
+    fn tells_bait_from_the_usual_price() {
+        assert_eq!(baits(&[1.0, 20.0, 21.0, 22.0, 25.0]), 1);
+        assert_eq!(baits(&[1.0, 2.0, 20.0, 21.0, 22.0]), 2);
+        assert_eq!(baits(&[1.0, 1.0, 1.0, 1.0, 20.0, 20.0, 20.0]), 0);
+        // Prices that just climb, or too few to tell.
+        assert_eq!(baits(&[1.0, 5.0, 10.0, 20.0, 40.0]), 0);
+        assert_eq!(baits(&[1.0, 20.0, 20.0]), 0);
+        assert_eq!(baits(&[]), 0);
+
+        let entry = |seller: &str, amount: f64, currency: &str| {
+            json!({ "item": { "rarity": "Rare", "ilvl": 80 }, "listing": {
+                "account": { "name": seller }, "indexed": "2026-12-30T10:00:00Z",
+                "price": { "amount": amount, "currency": currency } } })
+        };
+        let fetched = json!({ "result": [
+            entry("a", 5.0, "exalted"), entry("a", 5.0, "exalted"), entry("b", 1.0, "divine"),
+        ] });
+        let shown = listings(&fetched, false, &mut HashSet::new());
+        assert_eq!(shown.len(), 2);
+        assert_eq!(values(&shown, None), None);
+        let price = ExchangePrice { divine: 1.0, exalted: 350.0 };
+        let quote = Quote { price, history: None, traded: 0.0, category: "" };
+        let prices = HashMap::from([("Divine Orb".to_owned(), quote)]);
+        assert_eq!(values(&shown, Some(&prices)), Some(vec![5.0, 350.0]));
+        let two = worth("2 divine", &prices).unwrap();
+        assert_eq!((two.divine, two.exalted), (2.0, 700.0));
+        assert_eq!(worth("5 shells", &prices), None);
     }
 
     #[test]

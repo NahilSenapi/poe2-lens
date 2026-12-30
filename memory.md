@@ -9,7 +9,7 @@ PoE2 Lens, a Path of Exile 2 overlay in Rust: fast, clean, responsive, and light
 | Feature | State |
 |---|---|
 | Price check, including runes, expedition items and omens | Done, one hovered item at a time |
-| Price of a whole ritual window at once | Done for everything that stacks, with the price-check key while the mouse is off items; equipment must be hovered |
+| Price of a whole ritual window at once | Done for everything that stacks and for uniques, with the price-check key while the mouse is off items; magic and rare equipment must be hovered |
 | Session tracker: time in map | Done |
 | Session tracker: XP and gold per hour, and per map | Done, by reading the screen |
 | Stash tracker | Done by reading the screen, but switched off by the owner on 2026-12-30 until GGG releases a stash API for Path of Exile 2. `stash::ON` in `src/stash.rs` brings back everything, profit included |
@@ -50,18 +50,19 @@ PoE2 Lens, a Path of Exile 2 overlay in Rust: fast, clean, responsive, and light
 - **Market pictures** come from poe.ninja, whose price answers hold an address for every item. The trade site's own list lacks the lineage support gems (605 of 694 items). Each is downloaded once, when its row is first on screen, into `icons`.
 - **Adding a window:** put it last in `Window::ALL`. Saved places are a list in that order.
 - **Focus:** the windows over the game never take focus from the game. This means it cannot have text fields, so everything is a click.
-- **Hotkeys:** registered only while the game is in front, so Ctrl+D keeps working in other apps. Ctrl+D was chosen because other PoE 2 price checkers use it.
+- **Hotkeys:** registered only while the game is in front, so they keep working in other apps. Ctrl+Alt+F is the default price key (owner's choice). Not D: the game still sees it and walks right with WASD, which closes the ritual window (tried with Ctrl+D and Ctrl+Alt+D). Not Ctrl+F, believed to be the game's stash search.
 - **One key press, one action:** the hotkey sends a single Ctrl+C, the game's own item copy. Never automate more than that, and never read game memory.
 - **No login:** the app never asks for the trade site's session cookie. "Open on trade site" covers searches that need a login.
 
 ## Screen reading
 
-The official API offers none of this for PoE 2 (see above), so Ctrl+Shift+D (gold and XP) and Ctrl+D with the mouse off items (ritual window) take one picture of the game and `src/scan.rs` reads it. One press, one picture: never poll. The picture is not saved or sent anywhere.
+The official API offers none of this for PoE 2 (see above), so Ctrl+Shift+D (gold and XP) and Ctrl+Alt+F with the mouse off items (ritual window) take one picture of the game and `src/scan.rs` reads it. One press, one picture: never poll. The picture is not saved or sent anywhere.
 
 - **The price window fits its content** (owner's wish: no scrolling). `page` measures it each frame, `Hotkeys::fit_price` resizes it. It opens cloaked and is revealed once drawn at its final size, because hidden windows are not laid out; space for the answer is kept while searching. Listings are dropped one by one while it is higher than the game.
 - **The price window shows only the price check** (owner's wish): no doors to other windows and no Home. The Session window has those, and Ctrl+Shift+D opens it.
 - **A click on the game closes the price window** (owner's wish). The hotkey thread looks at the mouse buttons only while that window is open, and never holds the click back.
-- **Ritual prices have no key of their own** (owner's choice). GGG's rule: "Reading from the screen or clipboard may only be performed once per manual key press." So Ctrl+D looks at the screen only if the game copied nothing, and then the clipboard is not read. On an item in the ritual window it prices just that item.
+- **Ritual prices have no key of their own** (owner's choice). GGG's rule: "Reading from the screen or clipboard may only be performed once per manual key press." So Ctrl+Alt+F looks at the screen only if the game copied nothing, and then the clipboard is not read. On an item in the ritual window it prices just that item, and adds it to the list and the squares if the prices are showing.
+- **Prices on the ritual items** (owner's idea): `Window::Labels` covers the grid, lets clicks through and is cut down to the labels with a window region. The screen may not be polled to see whether the ritual window closed, so a click on the game, W/A/S/D/Space, Esc or taking another picture hides them.
 - **Tracking by itself** (owner's request, after PoE Overlay II): GGG's rule is one reading per manual key press while the user is aware of it, so a timer or a map change must never trigger one. The player's own inventory key does (`Event::Inventory`), half a second after the press. That this counts is our reading of the rule, not GGG's word. Hence off by default, with the explanation next to the switch. Overwolf offers its apps gold and XP directly (`character_gold`, `character_exp`), which is probably how PoE Overlay II does it; this app cannot use that.
 - Gold is only believed there if the title "Inventory" is on screen, because gold on the ground looks the same. Less gold than before was spent and counts for no map. Gains are divided by time in the maps since the last reading; under 10 seconds in a map is walking out.
 
@@ -71,8 +72,10 @@ The official API offers none of this for PoE 2 (see above), so Ctrl+Shift+D (gol
 - **Counts:** compared with pictures of the game's digits, because Windows' text recognition misses single digits. All 33 counts checked against a hand-made list were right, "13.2K" included. The game rounds large counts itself.
 - **Gold and the ritual title:** Windows' own text recognition (`Windows.Media.Ocr`), so nothing is bundled. In a picture of the whole screen it can place a word up to 60 pixels beside where it is, so the title is read a second time from the part around it before the grid is laid (same picture, no second look at the screen). Gold needs the inventory open.
 - **XP:** the share of the bar that is filled. The level comes from "is now level" lines in the log.
-- **Ritual items:** compared with the official item pictures, downloaded once (590 files, about 6 MB) into the app data folder. With all 590 pictures, a test on synthetic copies gave 551 right, 36 too close to call and 3 wrong. Close calls show both names and no price.
-- **Darkened ritual items** (too expensive to buy) match in grey: both in the owner's screenshot of 2026-12-30 (2560x1600) were recognised.
+- **Ritual items:** compared with the official item pictures, downloaded once (590 files, about 6 MB) into the app data folder. With all 590 pictures, a test on synthetic copies gave 551 right, 36 too close to call and 3 wrong. Close calls show the highest price with a "?".
+- **Uniques in the ritual window:** poe.ninja's item overview (`NINJA_ITEMS`) has price, picture and, coded in the picture's address, size in squares. Two real screenshots: all 16 pieces recognised, right ones score 0.92 or more, wrong ones below 0.75, so the limit is 0.8. Runemastered and Runeforged versions share the picture; the price is of the version with most listings.
+- **Badges:** ritual omens can have a round badge at the lower right and a gold frame, meaning unknown. `icon_features` leaves both areas out, or they are not recognised.
+- **Darkened ritual items** (too expensive to buy) match in grey: at first they got the name of another omen: families of 3 to 5 (`VoodooOmens1` to `4`) are one drawing in several colours. Now a grey one is all of its family (`ALIKE`), and one in colour is never compared in grey. All 16 were right on copies of the real pictures, in colour and grey.
 - **Telling the ritual title from other text:** Windows read it as "FAVOURS." in that screenshot, and the word can be elsewhere on the screen. So punctuation is ignored, and the one with "Tribute" right below it wins, then the largest.
 - **Sources:** slot positions are from saxe78/poe2pricer, digits from exalteye-poe2/exalt-eye and nokranger/poe-price-check, all MIT (licences in `assets/`). Xtendr/StashSession screenshots are GPL-3.0: they were used for local testing only and must not be added here.
 
@@ -90,10 +93,13 @@ The official API offers none of this for PoE 2 (see above), so Ctrl+Shift+D (gol
 
 ## Trade API findings (measured 2026-12-30, undocumented, may change)
 
-- A search without login may cost at most 50. Exact base 15, category 25, unique name 5, first use of the mod filters 10, each mod 5. That allows 5 mods with an exact base or 3 with a category.
+- A search without login may cost at least 65 (accepted on 2026-12-30; 50 was the limit measured before). The app picks up to 50 for rares by itself, since more mods match hardly anything. Exact base 15, category 25, unique name 5, first use of the mod filters 10, each mod 5. So 6 mods with a category.
 - An `explicit` mod filter also finds fractured, desecrated and crafted mods.
 - Currency is not listed under instant buyout (`securable`), so it uses `available`.
 - The bulk exchange endpoint needs a login (401).
+- **What a price check selects** (`trade::select_defaults`): uniques by name plus runes, corruption bonuses ("Corruption Enhancement", group `enchant`) and sockets; if nothing matches, once more without those. Rares by value of the mod, then tier; damage per second already contains the runes. Plain bases by item level (82 unlocks everything, from memory, not checked), sockets, quality above 20% and corruption. Waystones by their three strongest bonuses against usual ones (`strength`).
+- **Price fixers** (owner's wish): one listing per seller, and up to 3 listings below half of a group that agrees are marked as bait (`trade::baits`). The site's own `collapse` by account costs 15, too much next to mods.
+- Test searches count towards the player's own limit (30 in 5 minutes): on 2026-12-30 probing used it up during play. Keep them to a handful.
 - Search answers include their cost as `complexity`. Damage and defence filters cost 5 each, plus 5 with a category or 10 with an exact base.
 - Fetching offers has its own limits, apart from searching: 12 per 4 s, 16 per 12 s, 50 per 5 min, 1000 per 6 h. Searching also has 300 per 6 h. All are per IP address, so the website and other price checkers count too.
 - There is also a site-wide limit that answers 429 for every endpoint, without a policy header and with `Retry-After: 600`. In the first tester's log it struck after 15 searches and 15 fetches in about 2 minutes, half of what the published limits allow. The exact number is unknown, and that connection may have had other traffic. The app obeys `Retry-After`. Keep test scripts to a few requests per minute.

@@ -18,7 +18,7 @@ To update, quit the app and start the new file. Your settings and history stay.
 
 | Press, in the game | What happens |
 |---|---|
-| Ctrl+D | Price of the item under the mouse. With the mouse off items, prices of everything that stacks in an open ritual window |
+| Ctrl+Alt+F | Price of the item under the mouse. With the mouse off items, prices on the omens, currency and unique items in an open ritual window. Hover other equipment there and press it again to add its price |
 | Click on the game | Closes the price window |
 | Ctrl+Shift+D | Reads the screen once: gold (with the inventory open) and XP bar |
 | Hold View + left stick | Price check with a controller |
@@ -53,8 +53,8 @@ Send the log privately rather than posting it in public.
 
 ## Most useful to test
 
-- Does Ctrl+D show a price, for different kinds of items?
-- Does Ctrl+D with the mouse off items list an open ritual window?
+- Does Ctrl+Alt+F show a price, for different kinds of items?
+- Does Ctrl+Alt+F with the mouse off items put prices on the items of an open ritual window?
 - Are gold, XP and ritual items read correctly, at your resolution?
 - Does the time in map start and stop when it should?
 - Does the leveling guide turn to the right zone, and are its steps right?

@@ -34,7 +34,7 @@ pub struct Mod {
     pub selected: bool,
 }
 
-/// A weapon's damage per second or a piece of armour's total defence.
+/// A weapon's damage per second, a piece of armour's defence, a waystone's bonus or the sockets.
 #[derive(Debug, PartialEq)]
 pub struct Total {
     pub label: &'static str,
@@ -43,6 +43,9 @@ pub struct Total {
     pub value: f64,
     pub selected: bool,
 }
+
+/// The trade site's name for the number of sockets for runes.
+pub const SOCKETS: &str = "rune_sockets";
 
 #[derive(Debug, Default)]
 pub struct Item {
@@ -53,10 +56,18 @@ pub struct Item {
     pub category: Option<&'static str>,
     pub exact_base: bool,
     pub item_level: Option<u32>,
+    pub quality: Option<u32>,
+    pub corrupted: bool,
     pub gem_level: Option<u32>,
     pub stack: Option<u32>,
     pub totals: Vec<Total>,
     pub mods: Vec<Mod>,
+}
+
+impl Item {
+    pub fn is_waystone(&self) -> bool {
+        self.base.starts_with("Waystone")
+    }
 }
 
 fn entries(data: &Value) -> impl Iterator<Item = &Value> {
@@ -76,7 +87,9 @@ impl Db {
                 continue;
             };
             let global = text.strip_suffix(" (Local)");
-            let (key, numbers) = normalize(global.unwrap_or(text));
+            // Notes that the game leaves out.
+            let shown = global.unwrap_or(text).trim_end_matches(" (Gold Piles)");
+            let (key, numbers) = normalize(shown);
             map.entry(key).or_default().push(Stat {
                 id: id.to_owned(),
                 local: global.is_some(),
@@ -217,7 +230,8 @@ fn normalize(text: &str) -> (String, Vec<Option<f64>>) {
             key.push(if c == '\n' { ' ' } else { c });
         }
     }
-    (key, numbers)
+    // Tablets: the site has "a Map \n# use remaining" for "a Map\n10 uses remaining".
+    (key.replace("  ", " ").replace("uses remaining", "use remaining"), numbers)
 }
 
 /// A mod's wording without its numbers, the same for every roll.
@@ -307,9 +321,15 @@ pub fn parse(text: &str, db: &Db) -> Option<Item> {
     }
 
     let lines: Vec<&str> = lines.collect();
+    let quality = properties.iter().find(|(name, _)| *name == "Quality");
+    item.quality = quality
+        .and_then(|(_, value)| value.trim_start_matches('+').split('%').next()?.parse().ok());
+    item.corrupted = lines.iter().any(|line| matches!(*line, "Corrupted" | "Twice Corrupted"));
     if item.category.is_some() {
-        let fixed = lines.iter().any(|line| matches!(*line, "Corrupted" | "Mirrored"));
+        let fixed = item.corrupted || lines.contains(&"Mirrored");
         item.totals = totals(&properties, fixed);
+    } else if item.is_waystone() {
+        item.totals = waystone_bonuses(&properties);
     }
     let mut header = Header::default();
     let mut i = 0;
@@ -329,6 +349,23 @@ pub fn parse(text: &str, db: &Db) -> Option<Item> {
         i += 1;
     }
     Some(item)
+}
+
+/// What makes a waystone worth more than another of its tier.
+fn waystone_bonuses(properties: &[(&str, &str)]) -> Vec<Total> {
+    let names = [
+        ("Item Rarity", "map_iir"),
+        ("Pack Size", "map_packsize"),
+        ("Monster Rarity", "map_rare_monsters"),
+        ("Monster Effectiveness", "map_magic_monsters"),
+        ("Waystone Drop Chance", "map_bonus"),
+    ];
+    let bonus = |(label, id)| {
+        let (_, value) = properties.iter().find(|(name, _)| *name == label)?;
+        let value = value.trim_start_matches('+').split('%').next()?.parse().ok()?;
+        Some(Total { label, id, value, selected: false })
+    };
+    names.into_iter().filter_map(bonus).collect()
 }
 
 /// The trade site compares these as if the item had 20% quality, unless it can no longer change.
@@ -358,6 +395,7 @@ fn totals(properties: &[(&str, &str)], fixed: bool) -> Vec<Total> {
     let elemental = elemental.into_iter().map(damage).sum::<f64>() * speed;
     let all = physical + elemental + damage("Chaos Damage") * speed;
     let defence = |name: &str| property(name).and_then(number).unwrap_or(0.0);
+    let sockets = property("Sockets").map_or(0, |sockets| sockets.matches('S').count());
     let found = [
         ("Total DPS", "dps", all),
         // On its own, one kind of damage is the total already.
@@ -367,6 +405,7 @@ fn totals(properties: &[(&str, &str)], fixed: bool) -> Vec<Total> {
         ("Evasion", "ev", defence("Evasion Rating") * raise),
         ("Energy Shield", "es", defence("Energy Shield") * raise),
         ("Block", "block", defence("Block chance")),
+        ("Sockets", SOCKETS, sockets as f64),
     ];
     found
         .into_iter()
@@ -384,7 +423,11 @@ struct Header {
 
 impl Header {
     fn read(text: &str) -> Self {
-        let group = if text.starts_with("Implicit") { "implicit" } else { "explicit" };
+        let group = match text.split(' ').next() {
+            Some("Implicit") => "implicit",
+            Some("Corruption") => "enchant",
+            _ => "explicit",
+        };
         let affix = [("Prefix Modifier", 'P'), ("Suffix Modifier", 'S')]
             .into_iter()
             .find_map(|(name, letter)| text.contains(name).then_some(letter));
@@ -436,11 +479,17 @@ pub(crate) mod tests {
         let stat = |id: &str, text: &str| json!({ "id": id, "text": text });
         let stats = json!({ "result": [{ "entries": [
             stat("explicit.life", "# to maximum Life"),
+            stat("implicit.boss", "Empowers the Map Boss of a Map \n# use remaining"),
+            stat("explicit.gold", "#% increased Gold found in Map (Gold Piles)"),
             stat("explicit.fire", "#% to Fire Resistance"),
             stat("fractured.fire", "#% to Fire Resistance"),
             stat("implicit.fire", "#% to Fire Resistance"),
             stat("explicit.phys", "#% increased Physical Damage"),
             stat("rune.phys", "#% increased Physical Damage"),
+            stat("enchant.phys", "#% increased Physical Damage"),
+            stat("rune.life", "# to maximum Life"),
+            stat("explicit.strength", "# to Strength"),
+            stat("explicit.infusions", "# to maximum number of Elemental Infusions"),
             stat("explicit.adds", "Adds # to # Physical Damage"),
             stat("explicit.speed", "#% increased Attack Speed"),
             stat("explicit.speed_local", "#% increased Attack Speed (Local)"),
@@ -543,6 +592,18 @@ pub(crate) mod tests {
         let crossbow = "Quality: +29%\nPhysical Damage: 414-1,043\nAttacks per Second: 2.00";
         assert_eq!(totals("Crossbows", crossbow, ""), [("dps", 1457.0)]);
         assert_eq!(totals("Rings", "Quality: +5%", ""), []);
+        assert_eq!(totals("Body Armours", chest, "Twice Corrupted")[0], ("ar", 1510.0));
+        assert_eq!(totals("Gloves", "Sockets: S S ", ""), [("rune_sockets", 2.0)]);
+    }
+
+    #[test]
+    fn reads_what_a_waystone_gives() {
+        let text = "Item Class: Waystones\nRarity: Rare\nTranquil Path\nWaystone (Tier 16)\n--------\n\
+            Monster Level: 80\nRevives Available: 0 (augmented)\nItem Rarity: +12% (augmented)\n\
+            Pack Size: +24% (augmented)\nWaystone Drop Chance: +90% (augmented)\n--------\nItem Level: 80\n";
+        let item = parse(text, &db()).unwrap();
+        let bonuses: Vec<_> = item.totals.iter().map(|t| (t.id, t.value)).collect();
+        assert_eq!(bonuses, [("map_iir", 12.0), ("map_packsize", 24.0), ("map_bonus", 90.0)]);
     }
 
     #[test]

@@ -2,7 +2,11 @@
 //! Positions are for the English client; sizes scale with the height of the game window.
 use crate::screen::{Picture, Word};
 use serde::Deserialize;
-use std::{ops::RangeInclusive, sync::LazyLock};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::RangeInclusive,
+    sync::LazyLock,
+};
 
 /// Slot centres and sizes in a 1440 pixel high game, from saxe78/poe2pricer (see `assets/`).
 static TABS: LazyLock<Vec<Tab>> = LazyLock::new(|| {
@@ -31,9 +35,16 @@ const GLYPH_HEIGHT: usize = 22;
 const COUNT_SIZE: (usize, usize) = (102, 44);
 const COUNT_SCALE: f32 = 13.75 / 20.0;
 
-const RITUAL_COLUMNS: usize = 12;
-const RITUAL_ROWS: usize = 10;
+pub const RITUAL_COLUMNS: usize = 12;
+pub const RITUAL_ROWS: usize = 10;
 const RITUAL_CELL: f32 = 35.2 / 720.0;
+
+/// Two icons this similar in grey are one drawing in two colours.
+const ALIKE: f32 = 0.83;
+/// Equipment that fits a unique's picture worse than this is something else.
+const SAME: f32 = 0.8;
+/// Below this much colour, in percent of its light, a picture is grey.
+const GREY: u32 = 15;
 
 /// Icons are compared at this size.
 const ICON: usize = 24;
@@ -69,6 +80,8 @@ struct Glyph {
 #[derive(Clone)]
 pub struct Icon {
     pub names: Vec<String>,
+    /// How many squares it covers, across and down.
+    size: (usize, usize),
     color: Vec<f32>,
     grey: Vec<f32>,
 }
@@ -82,15 +95,38 @@ impl Icon {
         let (left, top) = ((side - width) / 2, (side - height) / 2);
         for (i, [r, g, b, a]) in rgba.iter().copied().enumerate() {
             let pixel = &mut pixels[(top + i / width) * side + left + i % width];
-            for (under, over) in pixel.iter_mut().zip([b, g, r]) {
-                let (a, u, o) = (u32::from(a), u32::from(*under), u32::from(over));
-                *under = ((o * a + u * (255 - a)) / 255) as u8;
-            }
+            *pixel = over_blue([r, g, b, a], *pixel);
         }
         let picture = Picture { width: side, height: side, pixels };
         let (color, grey) = icon_features(&picture, 0.0, 0.0, side as f32);
-        Self { names, color, grey }
+        Self { names, size: (1, 1), color, grey }
     }
+
+    /// Equipment. A narrow picture is in the middle of its squares.
+    pub fn gear(name: String, size: (usize, usize), rgba: &[[u8; 4]], width: usize) -> Self {
+        let height = rgba.len() / width;
+        let square = width.div_ceil(size.0).max(height.div_ceil(size.1));
+        let whole = (square * size.0, square * size.1);
+        let mut pixels = vec![[50, 12, 12, 255]; whole.0 * whole.1];
+        let (left, top) = ((whole.0 - width) / 2, (whole.1 - height) / 2);
+        for (i, art) in rgba.iter().enumerate() {
+            let pixel = &mut pixels[(top + i / width) * whole.0 + left + i % width];
+            *pixel = over_blue(*art, *pixel);
+        }
+        let picture = Picture { width: whole.0, height: whole.1, pixels };
+        let area = (0.0, 0.0, whole.0 as f32, whole.1 as f32);
+        let (color, grey) = gear_features(&picture, area, size);
+        Self { names: vec![name], size, color, grey }
+    }
+}
+
+/// A pixel of an item's picture on what is behind it.
+fn over_blue([r, g, b, a]: [u8; 4], mut behind: [u8; 4]) -> [u8; 4] {
+    for (under, over) in behind.iter_mut().zip([b, g, r]) {
+        let (a, u, o) = (u32::from(a), u32::from(*under), u32::from(over));
+        *under = ((o * a + u * (255 - a)) / 255) as u8;
+    }
+    behind
 }
 
 /// The open stash tab and how many of each item it holds.
@@ -112,12 +148,8 @@ pub fn stash(picture: &Picture, icons: &[Icon]) -> Option<(&'static str, Vec<(St
         let y = (slot.y - slot.h / 2.0 + offset.1) * unit;
         let count = count(picture, x, y, unit, 190.0)?;
         // The game moves items to other slots between leagues.
-        let name = match identify(picture, x, y, slot.w * unit, icons) {
-            Some(Match::Sure(icon, lead))
-                if lead >= 0.05 && !icon.names.iter().any(|n| n == name) =>
-            {
-                &icon.names[0]
-            }
+        let name = match identify(picture, x, y, slot.w * unit, icons, 0.05)[..] {
+            [icon] if !icon.names.iter().any(|n| n == name) => &icon.names[0],
             _ => name,
         };
         Some((name.to_owned(), count))
@@ -229,46 +261,159 @@ fn has_point(
         && brightest(left - 3..=left, 12..=19) < floor / 2.0
 }
 
-pub enum Match<'a> {
-    /// With its lead over the next best picture.
-    Sure(&'a Icon, f32),
-    Either(&'a Icon, &'a Icon),
+/// Something in the ritual window.
+pub struct Found<'a> {
+    /// What it can be, the most likely one first.
+    pub icons: Vec<&'a Icon>,
+    pub count: u32,
+    /// Its first square and how many it covers, across and down.
+    pub at: (usize, usize),
+    pub size: (usize, usize),
+}
+
+/// The squares of the ritual window, in pixels from the picture's corner.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Grid {
+    pub left: f32,
+    pub top: f32,
+    pub cell: f32,
+}
+
+pub struct Ritual<'a> {
+    pub grid: Grid,
+    pub items: Vec<Found<'a>>,
+    /// How many squares hold something that is not among the items.
+    pub unknown: usize,
 }
 
 /// Stackable items in the ritual window, or `None` if it is not open.
-/// Equipment looks alike whatever it is worth, so it is left out. Also how many squares hold
-/// something that is not among the items.
+/// Of equipment only `uniques` are told apart: the others look alike whatever they are worth.
 pub fn ritual<'a>(
     picture: &Picture,
     words: &[Word],
     icons: &'a [Icon],
-) -> Option<(Vec<(Match<'a>, u32)>, usize)> {
+    uniques: &'a [Icon],
+) -> Option<Ritual<'a>> {
     let title = ritual_title(words, picture.height)?;
     let cell = RITUAL_CELL * picture.height as f32;
     let (x, y) = title_center(picture, title);
     let left = x - cell * RITUAL_COLUMNS as f32 / 2.0;
     let top = y + cell * 2.16;
     let unit = picture.height as f32 / LAYOUT_HEIGHT;
-    let (mut items, mut unknown) = (Vec::new(), 0);
+    let mut items = Vec::new();
+    // The squares that hold something not recognised yet.
+    let mut rest = HashSet::new();
     for row in 0..RITUAL_ROWS {
         for column in 0..RITUAL_COLUMNS {
             let (x, y) = (left + column as f32 * cell, top + row as f32 * cell);
             if is_dark(picture, x, y, cell) {
                 continue;
             }
-            if let Some(found) = identify(picture, x, y, cell, icons) {
-                // Items the player cannot afford are drawn darker.
-                items.push((found, count(picture, x, y, unit, 90.0).unwrap_or(1)));
+            let icons = identify(picture, x, y, cell, icons, 0.01);
+            if icons.is_empty() {
+                rest.insert((column, row));
             } else {
-                unknown += 1;
+                // Items the player cannot afford are drawn darker.
+                let count = count(picture, x, y, unit, 90.0).unwrap_or(1);
+                items.push(Found { icons, count, at: (column, row), size: (1, 1) });
             }
         }
     }
+    let grid = Grid { left, top, cell };
+    items.extend(find_uniques(picture, grid, uniques, &mut rest));
+    let unknown = rest.len();
     crate::log!(
         "ritual: grid at {left:.0}, {top:.0}, cells of {cell:.1}; {} known, {unknown} not",
         items.len()
     );
-    Some((items, unknown))
+    // Without either, the title was the same word elsewhere, as when the window had just closed.
+    (!items.is_empty() || has_tribute(words, title, picture.height as f32)).then_some(Ritual {
+        grid,
+        items,
+        unknown,
+    })
+}
+
+/// Takes the squares of what it finds out of `rest`.
+fn find_uniques<'a>(
+    picture: &Picture,
+    Grid { left, top, cell }: Grid,
+    uniques: &'a [Icon],
+    rest: &mut HashSet<(usize, usize)>,
+) -> Vec<Found<'a>> {
+    let mut by_size: HashMap<_, Vec<&Icon>> = HashMap::new();
+    for icon in uniques {
+        by_size.entry(icon.size).or_default().push(icon);
+    }
+    let squares = |(column, row), (wide, high)| {
+        (column..column + wide).flat_map(move |x| (row..row + high).map(move |y| (x, y)))
+    };
+    let mut found = Vec::new();
+    for (&size, icons) in &by_size {
+        for column in 0..=RITUAL_COLUMNS.saturating_sub(size.0) {
+            for row in 0..=RITUAL_ROWS.saturating_sub(size.1) {
+                if !squares((column, row), size).any(|square| rest.contains(&square)) {
+                    continue;
+                }
+                let area = (
+                    left + column as f32 * cell,
+                    top + row as f32 * cell,
+                    size.0 as f32 * cell,
+                    size.1 as f32 * cell,
+                );
+                if let Some((score, icons)) = unique(picture, area, size, icons) {
+                    found.push((score, Found { icons, count: 1, at: (column, row), size }));
+                }
+            }
+        }
+    }
+    // Where two overlap, the better one is right.
+    found.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut taken = HashSet::new();
+    let mut clear = Vec::new();
+    for (_, item) in found {
+        let own: Vec<_> = squares(item.at, item.size).collect();
+        if own.iter().all(|square| !taken.contains(square)) {
+            own.iter().for_each(|square| {
+                rest.remove(square);
+            });
+            taken.extend(own);
+            clear.push(item);
+        }
+    }
+    clear
+}
+
+/// The unique in this area, if it is one, and how well it fits.
+fn unique<'a>(
+    picture: &Picture,
+    (x, y, width, height): (f32, f32, f32, f32),
+    size: (usize, usize),
+    icons: &[&'a Icon],
+) -> Option<(f32, Vec<&'a Icon>)> {
+    let dull = is_grey(picture, x, y, width, height);
+    let score = |dx: f32, dy: f32| -> Vec<f32> {
+        let (color, grey) = gear_features(picture, (x + dx, y + dy, width, height), size);
+        let score = |icon: &&Icon| {
+            if dull { dot(&grey, &icon.grey) } else { dot(&color, &icon.color) }
+        };
+        icons.iter().map(score).collect()
+    };
+    let mut scores = score(0.0, 0.0);
+    let most = |scores: &[f32]| scores.iter().copied().fold(-1.0, f32::max);
+    // Most places are not even close, and looking closer takes time.
+    if most(&scores) < 0.5 {
+        return None;
+    }
+    let step = width / size.0 as f32 * 0.03;
+    for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+        let moved = score(dx * step, dy * step);
+        scores.iter_mut().zip(moved).for_each(|(best, new)| *best = best.max(new));
+    }
+    let best = most(&scores);
+    let alike = |a: &Icon, b: &Icon| dull && dot(&a.grey, &b.grey) >= ALIKE;
+    let found = likely(icons.iter().copied(), scores.into_iter(), 0.02, alike);
+    (best >= SAME && !found.is_empty()).then_some((best, found))
 }
 
 /// Skips empty cells quickly.
@@ -282,21 +427,23 @@ fn is_favours(word: &Word) -> bool {
     word.text.trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case("favours")
 }
 
+/// The window shows the player's tribute right below its title.
+fn has_tribute(words: &[Word], title: &Word, height: f32) -> bool {
+    let center = |word: &Word| (word.x + word.width / 2.0, word.y + word.height / 2.0);
+    words.iter().filter(|word| word.text.to_lowercase().contains("tribute")).any(|word| {
+        let ((x, y), (left, top)) = (center(word), center(title));
+        (x - left).abs() < 0.1 * height && (0.04..0.1).contains(&((y - top) / height))
+    })
+}
+
 /// The ritual window's title. `height` is that of the screen.
 pub fn ritual_title(words: &[Word], height: usize) -> Option<&Word> {
     let height = height as f32;
-    let center = |word: &Word| (word.x + word.width / 2.0, word.y + word.height / 2.0);
-    // The window shows the player's tribute right below its title.
-    let has_tribute = |title: &Word| {
-        words.iter().filter(|word| word.text.to_lowercase().contains("tribute")).any(|word| {
-            let ((x, y), (left, top)) = (center(word), center(title));
-            (x - left).abs() < 0.1 * height && (0.04..0.1).contains(&((y - top) / height))
-        })
-    };
     // Other text on the screen can have the word too, but smaller.
     let titles = words.iter().filter(|word| is_favours(word) && word.height > 0.011 * height);
     titles.max_by(|a, b| {
-        has_tribute(a).cmp(&has_tribute(b)).then_with(|| a.height.total_cmp(&b.height))
+        let tribute = |title| has_tribute(words, title, height);
+        tribute(a).cmp(&tribute(b)).then_with(|| a.height.total_cmp(&b.height))
     })
 }
 
@@ -322,22 +469,22 @@ fn title_center(picture: &Picture, title: &Word) -> (f32, f32) {
     center
 }
 
+/// The items whose picture is in this square, the most likely one first. None if it is no known one.
+/// Those that score less than `margin` below it are among them.
 fn identify<'a>(
     picture: &Picture,
     x: f32,
     y: f32,
     size: f32,
     icons: &'a [Icon],
-) -> Option<Match<'a>> {
-    if icons.len() < 2 {
-        return None;
-    }
+    margin: f32,
+) -> Vec<&'a Icon> {
     let mut scores = vec![(-1.0f32, -1.0f32); icons.len()];
     for scale in [0.94, 1.0] {
         for dx in [-0.04, 0.0, 0.04] {
             for dy in [-0.04, 0.0, 0.04] {
-                let margin = (1.0 - scale) / 2.0;
-                let (left, top) = (x + (dx + margin) * size, y + (dy + margin) * size);
+                let edge = (1.0 - scale) / 2.0;
+                let (left, top) = (x + (dx + edge) * size, y + (dy + edge) * size);
                 let (color, grey) = icon_features(picture, left, top, size * scale);
                 for (icon, best) in icons.iter().zip(&mut scores) {
                     best.0 = best.0.max(dot(&color, &icon.color));
@@ -346,43 +493,85 @@ fn identify<'a>(
             }
         }
     }
-    // Colour tells more items apart; those the player cannot afford have none.
-    let ranked = [best_two(scores.iter().map(|s| s.0)), best_two(scores.iter().map(|s| s.1))];
-    for ((first, score), (_, next)) in ranked {
-        let lead = score - next;
-        if (score >= 0.8 && lead >= 0.01) || (score >= 0.7 && lead >= 0.15) {
-            return Some(Match::Sure(&icons[first], lead));
-        }
-        if score >= 0.85 {
-            let ((a, _), (b, _)) = ranked[0];
-            return Some(Match::Either(&icons[a], &icons[b]));
-        }
+    // Omens of one family differ only in colour, and what the player cannot afford has none.
+    if is_grey(picture, x, y, size, size) {
+        let alike = |a: &Icon, b: &Icon| dot(&a.grey, &b.grey) >= ALIKE;
+        likely(icons.iter(), scores.iter().map(|s| s.1), margin, alike)
+    } else {
+        likely(icons.iter(), scores.iter().map(|s| s.0), margin, |_, _| false)
     }
-    None
 }
 
-/// Index and score of the best and the second best.
-fn best_two(scores: impl Iterator<Item = f32>) -> ((usize, f32), (usize, f32)) {
-    let (mut best, mut second) = ((0, -1.0), (0, -1.0));
-    for (i, score) in scores.enumerate() {
-        if score > best.1 {
-            (second, best) = (best, (i, score));
-        } else if score > second.1 {
-            second = (i, score);
-        }
+/// The best icon if it is good enough, with those that score as high or are `alike`.
+fn likely<'a>(
+    icons: impl Iterator<Item = &'a Icon>,
+    scores: impl Iterator<Item = f32>,
+    margin: f32,
+    alike: impl Fn(&Icon, &Icon) -> bool,
+) -> Vec<&'a Icon> {
+    let mut ranked: Vec<_> = icons.zip(scores).collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let Some(&(first, best)) = ranked.first() else { return Vec::new() };
+    let (found, others): (Vec<_>, Vec<_>) =
+        ranked.into_iter().partition(|(icon, score)| best - score < margin || alike(first, icon));
+    let lead = best - others.first().map_or(-1.0, |(_, score)| *score);
+    if best < 0.8 && (best < 0.7 || lead < 0.15) {
+        return Vec::new();
     }
-    (best, second)
+    found.into_iter().map(|(icon, _)| icon).collect()
 }
 
-/// What icons are compared by, in colour and in grey. Leaves out the corner with the count.
+/// Whether what is in the area has no colour. The squares themselves are a dark blue.
+fn is_grey(picture: &Picture, x: f32, y: f32, width: f32, height: f32) -> bool {
+    let (left, top) = (x + width * 0.1, y + height * 0.1);
+    let inside = picture.cut(left, top, width * 0.8, height * 0.8, 40, 40);
+    let (mut color, mut light) = (0u32, 0u32);
+    for [b, g, r, _] in inside.pixels {
+        let most = b.max(g).max(r);
+        if most >= 70 {
+            color += u32::from(most - b.min(g).min(r));
+            light += u32::from(most);
+        }
+    }
+    color * 100 < light * GREY
+}
+
+/// What icons are compared by, in colour and in grey. Leaves out the corner with the count, the one
+/// where the ritual window puts a badge, and the edge, which it can give a gold frame.
 fn icon_features(picture: &Picture, x: f32, y: f32, size: f32) -> (Vec<f32>, Vec<f32>) {
+    features(picture, (x, y, size, size), |row, column| {
+        let edge = [row, column].iter().any(|at| *at < 2 || *at >= ICON - 2);
+        edge || (row < 9 && column < 13) || (row >= 14 && column >= 15)
+    })
+}
+
+/// The same for equipment. Leaves out the ornaments that show its rarity in two corners.
+fn gear_features(
+    picture: &Picture,
+    area: (f32, f32, f32, f32),
+    (wide, high): (usize, usize),
+) -> (Vec<f32>, Vec<f32>) {
+    // A third of a square.
+    let (across, down) = (ICON.div_ceil(3 * wide), ICON.div_ceil(3 * high));
+    features(picture, area, |row, column| {
+        let edge = [row, column].iter().any(|at| *at < 1 || *at >= ICON - 1);
+        let last = row >= ICON - down && column >= ICON - across;
+        edge || (row < down && column < across) || last
+    })
+}
+
+fn features(
+    picture: &Picture,
+    (x, y, width, height): (f32, f32, f32, f32),
+    skip: impl Fn(usize, usize) -> bool,
+) -> (Vec<f32>, Vec<f32>) {
     // Averaging 4x4 samples keeps large icons from being reduced to scattered pixels.
-    let fine = picture.cut(x, y, size, size, ICON * 4, ICON * 4);
+    let fine = picture.cut(x, y, width, height, ICON * 4, ICON * 4);
     let (mut color, mut grey) =
         (Vec::with_capacity(ICON * ICON * 3), Vec::with_capacity(ICON * ICON));
     for row in 0..ICON {
         for column in 0..ICON {
-            if row < 9 && column < 13 {
+            if skip(row, column) {
                 continue;
             }
             let mut sum = [0.0; 3];
@@ -621,6 +810,71 @@ mod tests {
     }
 
     #[test]
+    fn finds_uniques_in_the_ritual_window() {
+        let art = |seed: usize| -> Vec<[u8; 4]> {
+            // Two squares wide and three high.
+            (0..128 * 192)
+                .map(|i| ((i / 128 / 16) * 8 + i % 128 / 16 + 1) * (seed * 2 + 3) * 7919 % 251)
+                .map(|v| [v as u8, (v * 7 % 256) as u8, (v * 13 % 256) as u8, 255])
+                .collect()
+        };
+        let gear = |seed: usize| Icon::gear(seed.to_string(), (2, 3), &art(seed), 128);
+        let mut picture = blank(1400, 1309);
+        let title = Word { text: "FAVOURS".into(), x: 560.0, y: 100.0, width: 200.0, height: 20.0 };
+        let (left, top) = (660 - 6 * 64, 110 + 138);
+        for (seed, column, row) in [(1, 0, 0), (2, 2, 1), (7, 5, 5)] {
+            for (i, [r, g, b, _]) in art(seed).into_iter().enumerate() {
+                let (x, y) = (left + column * 64 + i % 128, top + row * 64 + i / 128);
+                picture.pixels[y * 1400 + x] = [b, g, r, 0];
+            }
+        }
+        let uniques = [gear(0), gear(1), gear(2)];
+        let found = ritual(&picture, &[title], &[], &uniques).unwrap();
+        let mut names: Vec<_> =
+            found.items.iter().map(|item| (&*item.icons[0].names[0], item.at, item.size)).collect();
+        names.sort();
+        assert_eq!(names, [("1", (0, 0), (2, 3)), ("2", (2, 1), (2, 3))]);
+        // The third one is a rare, so its six squares stay unknown.
+        assert_eq!(found.unknown, 6);
+    }
+
+    /// Omens come in families: one drawing in several colours. What the player cannot afford is
+    /// drawn grey, so then it can be any of them.
+    #[test]
+    fn names_the_whole_family_of_a_grey_omen() {
+        let block = |i: usize, seed: usize| ((i / 64 / 8) * 8 + i % 64 / 8 + 1) * seed * 7919 % 200;
+        let tinted = |seed: usize, [r, g, b]: [usize; 3]| -> Vec<[u8; 4]> {
+            let light = (0..64 * 64).map(|i| block(i, seed) + 40);
+            light.map(|v| [v * r / 100, v * g / 100, v * b / 100, 255].map(|c| c as u8)).collect()
+        };
+        let (yellow, blue) = (tinted(3, [100, 90, 30]), tinted(3, [40, 60, 100]));
+        let other = tinted(11, [100, 90, 30]);
+        let icons: Vec<Icon> = [("yellow", &yellow), ("blue", &blue), ("other", &other)]
+            .map(|(name, art)| Icon::new(vec![name.into()], art, 64, 64))
+            .into();
+        let names = |art: &[[u8; 4]]| -> Vec<&str> {
+            let mut picture = blank(64, 64);
+            for (pixel, [r, g, b, _]) in picture.pixels.iter_mut().zip(art) {
+                *pixel = [*b, *g, *r, 0];
+            }
+            let mut names: Vec<_> = identify(&picture, 0.0, 0.0, 64.0, &icons, 0.01)
+                .iter()
+                .map(|icon| icon.names[0].as_str())
+                .collect();
+            names.sort();
+            names
+        };
+        let grey = |art: &[[u8; 4]]| -> Vec<[u8; 4]> {
+            let light = |p: &[u8; 4]| p[..3].iter().map(|c| u32::from(*c)).sum::<u32>() / 4;
+            art.iter().map(|p| [light(p) as u8; 4]).collect()
+        };
+        assert_eq!((names(&yellow), names(&blue)), (vec!["yellow"], vec!["blue"]));
+        assert_eq!(names(&grey(&yellow)), ["blue", "yellow"]);
+        assert_eq!(names(&grey(&blue)), ["blue", "yellow"]);
+        assert_eq!(names(&grey(&other)), ["other"]);
+    }
+
+    #[test]
     fn finds_omens_in_the_ritual_window() {
         let art = |seed: usize| -> Vec<[u8; 4]> {
             // Blocks of colour that differ for every seed.
@@ -641,27 +895,36 @@ mod tests {
                 picture.pixels[y * 1400 + x] = [b, g, r, 0];
             }
         }
-        let (found, unknown) = ritual(&picture, &[title], &icons).unwrap();
+        let Ritual { grid, items: found, unknown } =
+            ritual(&picture, &[title], &icons, &[]).unwrap();
+        assert!((grid.left - left as f32).abs() < 2.0 && (grid.cell - 64.0).abs() < 0.1);
         // The third one is like none of the pictures.
         assert_eq!(unknown, 1);
         let names: Vec<_> = found
             .iter()
-            .map(|(found, _)| match found {
-                Match::Sure(icon, _) => icon.names[0].clone(),
-                Match::Either(a, b) => format!("{}/{}", a.names[0], b.names[0]),
-            })
+            .map(|found| (found.icons.len(), &*found.icons[0].names[0], found.at.0, found.at.1))
             .collect();
-        assert_eq!(names, ["1", "2"]);
+        assert_eq!(names, [(1, "1", 0, 0), (1, "2", 5, 9)]);
         // Two pictures that cannot be told apart.
         let mut icons = icons;
         icons.push(Icon::new(vec!["twin".into()], &art(1), 64, 64));
-        let (found, _) = ritual(
+        let found = ritual(
             &picture,
             &[Word { text: "FAVOURS".into(), x: 560.0, y: 100.0, width: 200.0, height: 20.0 }],
             &icons,
+            &[],
         )
         .unwrap();
-        assert!(matches!(found[0].0, Match::Either(..)) && matches!(found[1].0, Match::Sure(..)));
-        assert!(ritual(&picture, &[], &icons).is_none());
+        assert_eq!([0, 1].map(|i| found.items[i].icons.len()), [2, 1]);
+        assert!(ritual(&picture, &[], &icons, &[]).is_none());
+
+        // The same word elsewhere, over a game scene: nothing known, and no tribute below it.
+        let scene =
+            Picture { width: 1400, height: 1309, pixels: vec![[120, 90, 80, 0]; 1400 * 1309] };
+        let word =
+            |text: &str, y| Word { text: text.into(), x: 560.0, y, width: 200.0, height: 20.0 };
+        assert!(ritual(&scene, &[word("FAVOURS", 100.0)], &icons, &[]).is_none());
+        let words = [word("FAVOURS", 100.0), word("TRIBUTE", 190.0)];
+        assert!(ritual(&scene, &words, &icons, &[]).is_some_and(|found| found.items.is_empty()));
     }
 }

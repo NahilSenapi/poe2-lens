@@ -18,16 +18,29 @@ The version number lives in `Cargo.toml`. Add an entry here for each one; `relea
 - XP of a map is shown as a number instead of a share of the level
 - The price-check key also prices an open ritual window, when the mouse is not on an item. Ctrl+Shift+D now reads only gold and XP
 - The price window shows only the price check: no buttons for other pages, and the price-check key closes the Session and League windows
-- Below the ritual prices, how many squares of the window hold equipment or something not recognised
+- Ritual prices show on the items themselves, in the corner of each square, and a small window lists them from the highest to the lowest. Unique items are recognised by their picture and get the price of their common version. Hover other equipment in the ritual window and press the key to add its price to both
+- An omen the player cannot afford is drawn grey, and then looks like others of its family. It now shows the highest price it can have with a "?", and the list names all it can be
+- The price-check key is Ctrl+Alt+F for new installs, because D also moves the character with WASD, which closes the ritual window. A key that was saved before stays as it is
 - The price window is smaller: narrower, a slim top bar, the 5 cheapest listings, and its buttons in one row
 - The price window is as high as what it shows, so nothing needs scrolling, and it appears at that size at once. If an item is too long for the screen, it shows fewer listings
 - New look: deep aubergine cloth with a faint woven lily, brighter gold and wine-red title plates, instead of grey stone
+- Price checks of unique items count what was added to them: runes, corruption bonuses and sockets. If nobody sells one like that, the price is without them, and the window says so
+- Price checks of rare and magic items pick the better mods: high tiers first, and mods such as reduced attribute requirements last. Runes, corruption bonuses and sockets are added if there is room
+- Up to six mods of a rare item can be searched at once, instead of three
+- Price checks of plain bases count the sockets and a quality above 20%, take item level 82 as enough, and compare corrupted bases only with corrupted ones
+- Waystones are compared by their three best bonuses, such as drop chance and pack size, instead of only by tier
+- Fixed: omens with a badge in the ritual window were not recognised
+- Tablets are compared by their uses left and their gold bonus too, which were ignored
+- Listings far below a group of sellers who agree are greyed out as likely bait and do not count as the price. Each seller counts once
+- Fixed: a corruption bonus was searched as one of the item's own mods
+- Fixed: "Twice Corrupted" items showed too high damage and defences
 - A click on the game closes the price window. The other windows stay until Esc
 - Fixed: the endgame town counted as a map
 - Fixed: the time in a map was lost when the game crashed or was closed in it
 - Fixed: XP read before the level was known was left out of a map
 - Fixed: an open ritual window was often not found, or taken to be where another text says "Favours"
 - Fixed: ritual items could be missed or get the wrong name, because the place of the window's title was measured wrong
+- Fixed: a ritual window that had just closed gave "119 more squares" instead of saying that there is nothing to price
 - Fixed: one item picture that could not be loaded stopped all ritual prices
 - Fixed: the leveling guide went back to old steps in town after a zone that only first characters need, and jumped ahead after a short look into a later zone
 - Fixed: a window could open over another app just after leaving the game

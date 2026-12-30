@@ -20,8 +20,9 @@ use windows_sys::Win32::{
     Graphics::{
         Dwm::{DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute},
         Gdi::{
-            EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
-            MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+            ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, EnumDisplayMonitors,
+            GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
+            MONITORINFO, MonitorFromPoint, MonitorFromWindow, RGN_OR, SetWindowRgn,
         },
     },
     Storage::FileSystem::FileTimeToLocalFileTime,
@@ -79,6 +80,10 @@ const INVENTORY_DELAY: u32 = 500;
 /// Without input for this long, the player is idle.
 const IDLE: u32 = 5 * 60 * 1000;
 
+/// Walking or rolling closes the game's own windows.
+/// shortcut: the default keys only, read the game's settings once someone plays with others.
+const MOVES: [u16; 5] = [b'W' as u16, b'A' as u16, b'S' as u16, b'D' as u16, VK_SPACE];
+
 const AUTOSTART_KEY: *const u16 = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const AUTOSTART_NAME: *const u16 = w!("PoE2 Lens");
 /// Tells the app to start without showing the dashboard.
@@ -127,12 +132,21 @@ pub enum Window {
     League,
     Tracker,
     Guide,
+    /// The prices on the items in the ritual window. Clicks go through it.
+    Labels,
 }
 
 impl Window {
     /// New ones go last, or saved places end up at the wrong window.
-    pub const ALL: [Self; 6] =
-        [Self::Price, Self::Stash, Self::Session, Self::League, Self::Tracker, Self::Guide];
+    pub const ALL: [Self; 7] = [
+        Self::Price,
+        Self::Stash,
+        Self::Session,
+        Self::League,
+        Self::Tracker,
+        Self::Guide,
+        Self::Labels,
+    ];
 
     /// These are small and stay while the player plays; Esc does not close them.
     pub fn stays(self) -> bool {
@@ -187,10 +201,22 @@ struct Shared {
     /// Null until `attach` found them.
     handles: [isize; Window::ALL.len()],
     open: [bool; Window::ALL.len()],
-    /// Of the price window, which is as high as what it shows.
-    price_height: f32,
+    /// Of the price window, which is only as large as what it shows.
+    price_size: (f32, f32),
+    labels: Labels,
+    /// The ritual window may have closed since its picture was taken.
+    labels_stale: bool,
     /// The height of the game, for windows at normal size.
     room: f32,
+}
+
+/// Where prices go, in pixels.
+#[derive(Clone, Default)]
+pub struct Labels {
+    /// The squares of the ritual window, from the corner of the game.
+    pub area: RECT,
+    /// The only parts of it that are drawn, from its corner.
+    pub marks: Vec<RECT>,
 }
 
 /// Lets the UI talk to the hotkey thread, which is the only one that shows and hides windows.
@@ -238,13 +264,34 @@ impl Hotkeys {
         self.post(WM_SHOW, window as usize, beside.map_or(-1, |b| b as isize));
     }
 
-    /// Makes the price window as high as this if the game is. Tells how much too high it would be.
-    pub fn fit_price(&self, height: f32) -> f32 {
+    /// Shows prices on the items in the ritual window, unless that may have closed.
+    pub fn label(&self, labels: Labels) {
+        lock(&self.shared).labels = labels;
+        self.show(Window::Labels, None);
+    }
+
+    /// How far across and down the ritual window's squares the mouse is, 0 to 1, while they have
+    /// prices on them.
+    pub fn on_labels(&self) -> Option<(f32, f32)> {
+        let handle = lock(&self.shared).handles[Window::Labels as usize];
+        let mut area = RECT::default();
+        // SAFETY: the out-pointer is to a live local; a null window leaves it empty.
+        unsafe { GetWindowRect(handle as HWND, &mut area) };
+        let part = |at: i32, from: i32, to: i32| {
+            (from..to).contains(&at).then(|| (at - from) as f32 / (to - from) as f32)
+        };
+        let (x, y) = cursor();
+        let place = (part(x, area.left, area.right)?, part(y, area.top, area.bottom)?);
+        self.is_open(Window::Labels).then_some(place)
+    }
+
+    /// Makes the price window this large if the game is. Tells how much too high it would be.
+    pub fn fit_price(&self, width: f32, height: f32) -> f32 {
         let mut shared = lock(&self.shared);
         let room = shared.room;
         let height = height.ceil();
-        if (shared.price_height - height).abs() > 1.0 {
-            shared.price_height = height;
+        if shared.price_size.0 != width || (shared.price_size.1 - height).abs() > 1.0 {
+            shared.price_size = (width, height);
             drop(shared);
             self.post(WM_FIT, 0, 0);
         }
@@ -443,7 +490,9 @@ pub fn start(
         config,
         handles: Default::default(),
         open: Default::default(),
-        price_height: Window::Price.size().1,
+        price_size: Window::Price.size(),
+        labels: Labels::default(),
+        labels_stale: false,
         room: f32::INFINITY,
     };
     let shared = Arc::new(Mutex::new(shared));
@@ -709,7 +758,9 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
                 wait_until_hidden(shared, &open);
             }
             let picture = Picture::capture(game);
-            open.iter().for_each(|window| show(shared, *window, game, None));
+            // The key that asked for the picture may have moved the ritual window.
+            let back = open.iter().filter(|window| **window != Window::Labels);
+            back.for_each(|window| show(shared, *window, game, None));
             picture
         }
     };
@@ -806,6 +857,10 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
                     let (x, y) = cursor();
                     if (left || right) && !is_own(WindowFromPoint(POINT { x, y })) {
                         hide(shared, Window::Price);
+                        hide(shared, Window::Labels);
+                    }
+                    if MOVES.iter().any(|key| state(*key) < 0) {
+                        hide(shared, Window::Labels);
                     }
                 }
                 WM_TIMER if pad_timer != 0 && msg.wParam == pad_timer => {
@@ -918,12 +973,16 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
                             // so never both.
                             on_event(match copy_hovered_item() {
                                 Some(text) => Event::Copied(text),
-                                None => Event::Nothing(take_picture(game, |_, _| true)),
+                                None => {
+                                    let picture = take_picture(game, |_, _| true);
+                                    lock(shared).labels_stale = false;
+                                    Event::Nothing(picture)
+                                }
                             });
                             // Not earlier, or they could still be fading in the picture.
                             let others = Window::ALL.iter().filter(|w| !w.stays());
                             others
-                                .filter(|w| **w != Window::Price)
+                                .filter(|w| !matches!(w, Window::Price | Window::Labels))
                                 .for_each(|window| hide(shared, *window));
                             if second.is_none() && !is_open(&Window::Price) {
                                 cloak(lock(shared).handles[Window::Price as usize] as HWND, true);
@@ -959,6 +1018,7 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
                 // The answer to a key press can come after the player went to another app.
                 WM_SHOW if !in_game && second.is_none() => {}
                 WM_SHOW if msg.wParam == Window::Guide as WPARAM && !config().guide => {}
+                WM_SHOW if msg.wParam == Window::Labels as WPARAM && lock(shared).labels_stale => {}
                 WM_SHOW if IsWindow(game) != 0 => {
                     let beside = usize::try_from(msg.lParam).ok().map(|i| Window::ALL[i]);
                     present(Window::ALL[msg.wParam], game, second, beside);
@@ -1009,7 +1069,7 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
                 KillTimer(null_mut(), inventory_timer);
                 inventory_timer = 0;
             }
-            let watch = in_game && is_open(&Window::Price);
+            let watch = in_game && (is_open(&Window::Price) || is_open(&Window::Labels));
             if watch && click_timer == 0 {
                 (left_down, right_down) = (true, true);
                 click_timer = SetTimer(null_mut(), 0, PAD_TICK, None);
@@ -1030,9 +1090,9 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
     }
 }
 
-/// The top of a window that must not hang over the bottom of the game, nor over its top.
-fn inside(top: i32, height: i32, game: RECT) -> i32 {
-    top.min(game.bottom - height).max(game.top)
+/// The start of a window that must not hang over the end of the game, nor over its start.
+fn inside(at: i32, size: i32, start: i32, end: i32) -> i32 {
+    at.min(end - size).max(start)
 }
 
 /// Whether a key went down since the last look, from what `GetAsyncKeyState` says. `down` is whether
@@ -1188,6 +1248,7 @@ fn hide(shared: &Mutex<Shared>, window: Window) {
     let handle = {
         let mut shared = lock(shared);
         shared.open[window as usize] = false;
+        shared.labels_stale |= window == Window::Labels;
         shared.handles[window as usize] as HWND
     };
     // SAFETY: no pointers; a null window is refused.
@@ -1211,13 +1272,60 @@ unsafe fn wait_until_hidden(shared: &Mutex<Shared>, windows: &[Window]) {
     }
 }
 
+/// Puts the prices on the items in the ritual window. Only they are there; the rest is cut away.
+unsafe fn show_labels(shared: &Mutex<Shared>, game: HWND) {
+    let (handle, Labels { area, marks }) = {
+        let shared = lock(shared);
+        (shared.handles[Window::Labels as usize] as HWND, shared.labels.clone())
+    };
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: the out-pointer is to a live local. Windows owns the region once the window has it.
+    unsafe {
+        let region = CreateRectRgn(0, 0, 0, 0);
+        for mark in &marks {
+            let part = CreateRectRgn(mark.left, mark.top, mark.right, mark.bottom);
+            CombineRgn(region, region, part, RGN_OR);
+            DeleteObject(part);
+        }
+        if SetWindowRgn(handle, region, 1) == 0 {
+            DeleteObject(region);
+            crate::log!("cannot cut out the prices: error {}", GetLastError());
+            return;
+        }
+        let style = GetWindowLongPtrW(handle, GWL_EXSTYLE);
+        // Transparent means here that the mouse is on the game below it.
+        let more = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+        SetWindowLongPtrW(handle, GWL_EXSTYLE, style | more as isize);
+        SetLayeredWindowAttributes(handle, 0, 255, LWA_ALPHA);
+        let mut corner = POINT { x: area.left, y: area.top };
+        ClientToScreen(game, &mut corner);
+        SetWindowPos(
+            handle,
+            HWND_TOPMOST,
+            corner.x,
+            corner.y,
+            area.right - area.left,
+            area.bottom - area.top,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
+        );
+        crate::log!("{} prices on a ritual window at {}, {}", marks.len(), corner.x, corner.y);
+    }
+    lock(shared).open[Window::Labels as usize] = true;
+}
+
 /// Shows a window over the game, without taking focus from the game. One that is open stays where
 /// it is.
 unsafe fn show(shared: &Mutex<Shared>, window: Window, game: HWND, beside: Option<Window>) {
+    if window == Window::Labels {
+        // SAFETY: the same is asked of the caller.
+        return unsafe { show_labels(shared, game) };
+    }
     // Not locked during the calls below: some wait for the UI thread, which may want the lock.
-    let (config, handles, open, price_height) = {
+    let (config, handles, open, price_size) = {
         let shared = lock(shared);
-        (shared.config, shared.handles, shared.open, shared.price_height)
+        (shared.config, shared.handles, shared.open, shared.price_size)
     };
     let handle = handles[window as usize] as HWND;
     if handle.is_null() {
@@ -1240,8 +1348,7 @@ unsafe fn show(shared: &Mutex<Shared>, window: Window, game: HWND, beside: Optio
         GetWindowRect(game, &mut area);
         let scale = GetDpiForWindow(game).max(96) as f32 / 96.0 * config.size;
         lock(shared).room = (area.bottom - area.top) as f32 / scale;
-        let (width, height) = window.size();
-        let height = if window == Window::Price { price_height } else { height };
+        let (width, height) = if window == Window::Price { price_size } else { window.size() };
         let width = (width * scale).round() as i32;
         let height = ((height * scale).round() as i32).min(area.bottom - area.top);
         let on_screen = |(x, y): &(i32, i32)| {
@@ -1267,8 +1374,13 @@ unsafe fn show(shared: &Mutex<Shared>, window: Window, game: HWND, beside: Optio
         GetWindowRect(handle, &mut now);
         let stays = open[window as usize] && place.is_none();
         let (x, y) = if stays { (now.left, now.top) } else { (x, y) };
-        // It may have grown.
-        let y = if window == Window::Price { inside(y, height, area) } else { y };
+        // It may have grown, or shrunk away from the edge it was at.
+        let (x, y) = if window == Window::Price {
+            let x = if stays && now.right >= area.right { area.right } else { x };
+            (inside(x, width, area.left, area.right), inside(y, height, area.top, area.bottom))
+        } else {
+            (x, y)
+        };
         let done = SetWindowPos(
             handle,
             HWND_TOPMOST,
@@ -1410,8 +1522,11 @@ mod tests {
     #[test]
     fn keeps_a_grown_window_inside_the_game() {
         let game = RECT { left: 0, top: 100, right: 1920, bottom: 1180 };
-        assert_eq!([300, 700, 0].map(|top| inside(top, 600, game)), [300, 580, 100]);
-        assert_eq!(inside(300, 1080, game), 100);
+        assert_eq!(
+            [300, 700, 0].map(|top| inside(top, 600, game.top, game.bottom)),
+            [300, 580, 100]
+        );
+        assert_eq!(inside(300, 1080, game.top, game.bottom), 100);
     }
 
     #[test]

@@ -151,10 +151,9 @@ fn places<'de, D: Deserializer<'de>>(from: D) -> Result<Places, D::Error> {
 
 impl Default for Settings {
     fn default() -> Self {
-        let key = u16::from(b'D');
         Self {
-            check: Hotkey { modifiers: MOD_CONTROL, key },
-            read: Hotkey { modifiers: MOD_CONTROL | MOD_SHIFT, key },
+            check: Hotkey { modifiers: MOD_CONTROL | MOD_ALT, key: u16::from(b'F') },
+            read: Hotkey { modifiers: MOD_CONTROL | MOD_SHIFT, key: u16::from(b'D') },
             pad: Pad::default(),
             track: false,
             inventory: u16::from(b'I'),
@@ -215,11 +214,9 @@ mod tests {
     #[test]
     fn names_and_offers_hotkeys() {
         let settings = Settings::default();
-        assert_eq!(settings.check.label(), "Ctrl+D");
+        assert_eq!(settings.check.label(), "Ctrl+Alt+F");
         assert_eq!(settings.read.label(), "Ctrl+Shift+D");
         assert_eq!(Hotkey { modifiers: 0, key: VK_F11 }.label(), "F11");
-        let three = Hotkey { modifiers: MOD_CONTROL | MOD_ALT, ..settings.check };
-        assert_eq!(three.label(), "Ctrl+Alt+D");
         assert!(keys(0).all(|key| key_name(key).len() > 1));
         assert!(keys(MOD_CONTROL).all(|key| key_name(key) != "C"));
         // Settings saved by an older version lack the newer fields.
@@ -228,7 +225,7 @@ mod tests {
         assert!(old.favourites.is_empty());
         let old = r#"{"size":1.15,"places":[null,null,[5,6],null,[7,8]]}"#;
         let old: Settings = serde_json::from_str(old).unwrap();
-        assert_eq!(old.places, [None, None, Some((5, 6)), None, Some((7, 8)), None]);
+        assert_eq!(old.places, [None, None, Some((5, 6)), None, Some((7, 8)), None, None]);
         let saved = serde_json::to_string(&old).unwrap();
         assert_eq!(serde_json::from_str::<Settings>(&saved).unwrap().places, old.places);
     }

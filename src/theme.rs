@@ -17,7 +17,10 @@ const SUNKEN: Color32 = Color32::from_rgb(18, 11, 21);
 const ROW: Color32 = Color32::from_rgb(54, 37, 58);
 const ROW_DARK: Color32 = Color32::from_rgb(25, 16, 29);
 const RAISED: Color32 = Color32::from_rgb(52, 35, 55);
-const SELECTED: Color32 = Color32::from_rgb(84, 55, 82);
+/// Dark enough for the blue of mods on it.
+const SELECTED: Color32 = Color32::from_rgb(46, 27, 49);
+/// The arch of an open window.
+const LIT: Color32 = Color32::from_rgb(84, 55, 82);
 const GOLD: Color32 = Color32::from_rgb(190, 150, 84);
 pub const GOLD_LIT: Color32 = Color32::from_rgb(244, 218, 160);
 const GOLD_DIM: Color32 = Color32::from_rgb(98, 73, 48);
@@ -707,7 +710,7 @@ pub fn polish(ui: &Ui, response: &Response) {
     let hot = response.hovered() || response.has_focus();
     let ember = if hot { EMBER_LIT } else { EMBER };
     // Added to what is there, so that the text stays bright.
-    let light = ember.gamma_multiply(0.75).additive();
+    let light = ember.gamma_multiply(0.4).additive();
     shade(painter, rect.with_min_y(rect.center().y), Color32::TRANSPARENT, light);
     // Faint, as it also covers the text.
     painter.add(worn(painter, rect.min, &corners(rect), 0.4));
@@ -1203,8 +1206,8 @@ pub fn doors(ui: &mut Ui, doors: &[(&str, Door)]) -> (Option<usize>, Response) {
         let outline = arch(Rect::from_x_y_ranges(cell.x_range().shrink(2.0), top..=bottom), 20.0);
         let (light, dark, edge, color) = match door {
             Door::Here => (Color32::from_rgb(92, 60, 88), PAGE, GOLD_LIT, GOLD_LIT),
-            _ if response.hovered() => (SELECTED, RAISED, GOLD, TEXT),
-            Door::Open => (SELECTED, RAISED, GOLD, TEXT),
+            _ if response.hovered() => (LIT, RAISED, GOLD, TEXT),
+            Door::Open => (LIT, RAISED, GOLD, TEXT),
             Door::Closed => (RAISED, SUNKEN, GOLD_DIM, MUTED),
         };
         fill(ui.painter(), &outline, light, dark);
@@ -1267,6 +1270,16 @@ pub fn menu_item(ui: &mut Ui, open: bool, label: &str) -> bool {
     let at = pos2(rect.left() + 30.0, rect.center().y);
     raised_text(ui.painter(), at, Align2::LEFT_CENTER, label, 22.0, color);
     response.clicked()
+}
+
+/// A price on an item in the game. `rich` ones stand out.
+pub fn price_label(ui: &Ui, area: Rect, text: &str, size: f32, rich: bool) {
+    let painter = ui.painter();
+    let (edge, ink) = if rich { (GOLD_LIT, GOLD_LIT) } else { (BRONZE, TEXT) };
+    painter.rect_filled(area, 0.0, BACKGROUND);
+    painter.rect_stroke(area, 0.0, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+    let font = egui::FontId::new(size, egui::FontFamily::Name("bold".into()));
+    painter.text(area.center(), egui::Align2::CENTER_CENTER, text, font, ink);
 }
 
 /// One line of a list: columns start at the given fractions of the width. Returns its area.
