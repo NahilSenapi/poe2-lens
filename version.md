@@ -1,0 +1,77 @@
+# Versions
+
+This project uses [Semantic Versioning](https://semver.org): MAJOR.MINOR.PATCH.
+
+- **MAJOR**: a change that breaks how people use the app, such as a changed default hotkey
+- **MINOR**: a new feature
+- **PATCH**: a fix
+
+While the version is 0.x, a MINOR release may also break things.
+The version number lives in `Cargo.toml`. Add an entry here for each one; `release.ps1` checks for it.
+
+## 0.5.0 (2026-12-30)
+
+- The app is now called PoE2 Lens. Its files are in a new folder, `poe2-lens`, in the app data folder
+- A new look in the style of the game's windows: stone, gold frames, name plates and red gems, with pointed arches and titles in small capitals
+- Buttons in the manner of the game's: black slabs in a notched bronze frame, lit from below, and round red close buttons
+- Worn metal and stone: pits, scratches and hairline cracks on frames, plates, buttons, panels and rows
+- Price, Stash, Session and League are separate windows over the game; drag one by its top strip and it stays there
+- The arches at the top of a window open and close the others
+- Small tracker that stays on screen during play, with map time, XP and gold per hour, and the XP penalty
+- Dashboard: a normal, resizable window with a side menu, all past sessions and every castle
+- Home page on the dashboard: character, playtime, maps and profit of the last 14 days, a chart per day, the last session and the stash value
+- The dashboard opens by itself when the game closes or after 5 minutes without input in the game, and goes away when the player is back; Settings can turn this off
+- Second monitor mode, off by default: the dashboard moves to the monitor the game is not on and shows price checks and screen readings there, and nothing opens over the game
+- The stash check is switched off until GGG offers an official way to read a stash: the Stash page and window, stash value, its chart and profit are hidden. Ctrl+Shift+D still reads gold, XP and the ritual window
+- Chart of the stash's value over the whole league, one value per day the stash was read
+- Controller: hold View and press the left stick for a price check, the right stick to read the screen or LB to close windows, and move the right stick to scroll; the buttons can be changed in Settings. On the dashboard the D-pad changes the page, the right stick scrolls and B closes. Works with Xbox controllers, DualShock 4 and DualSense, and shows each one's own button symbols
+- Safer: the app loads Windows' own DLLs only, never one put next to it, and talks to websites over HTTPS only
+- Lighter: a smaller file, no work for list rows that are out of sight, no hidden Stash window, and screen pictures cannot pile up while the network is slow
+- Item pictures in the ritual window are recognised about twice as fast, on AMD and Intel processors alike
+- Starts without the Visual C++ runtime installed
+- Quick repeated price checks run only the newest search, which saves the trade site's limit
+- An icon: a golden sun-faced orb wearing round glasses
+- Setting for the opacity of the windows over the game, from 100% down to 50%. The dashboard stays solid
+- About page: the version, a check for updates, and where the log file is
+- Detailed log file for finding problems, crashes included. It leaves out character names, the Windows user name and copied text that is not an item, and is never sent by the app
+- Fixed: the controller button menus in Settings overlapped at 130% size
+- Closing the game ends the session, and time spent before a restart no longer counts as map time
+- Closing the dashboard keeps the app running for the game; Quit in its menu stops it
+
+## 0.4.0 (2026-12-30)
+
+- League tab: castles held by each faction, and which are under attack
+- XP penalty in the Session tab: how much of full XP the current map gives at your level
+- Your level follows the game's log once you pick your character
+- XP per hour no longer misses a level-up, or counts a party member's, once you pick your character
+
+## 0.3.0 (2026-12-30)
+
+- Profit per map: what the stash gained since the last reading, shared between the maps run in between
+- Weapons are searched by damage per second, and armour can be searched by its total defences
+- Past sessions are kept, with length, maps, XP and gold per hour, and profit
+- Waystone mods can be marked as deadly; the app warns when a waystone has one
+- 7 day price trends for everything priced by poe.ninja
+- Settings: both hotkeys, panel side and size, and starting with Windows
+- Several stash tabs of the same kind can be tracked, and a tab can be forgotten
+- Ritual windows: also runes, essences, catalysts and everything else that stacks
+- One click opens an item on the PoE 2 wiki, from a price check or any item list
+- Fixed: six special essences in the essence tab were taken for other essences
+
+## 0.2.0 (2026-12-30)
+
+- Ctrl+Shift+D reads the screen once: the open stash tab, the ritual window, your gold and the XP bar
+- Stash tab: value of each special stash tab at currency exchange prices, and the change over 24 hours
+- Session tab: XP and gold gained and per hour, from two or more readings
+- Ritual window: prices every omen and currency item in it at once
+
+## 0.1.0 (2026-12-30)
+
+First version.
+
+- Ctrl+D over an item in Path of Exile 2 shows the cheapest matching trade listings
+- Pick which mods to match, how close the rolls must be, and whether the exact base matters
+- Open the same search on the trade site
+- Runes, expedition items, omens and other currency show their currency exchange price from poe.ninja
+- Session tab: time spent in each map, read from the game's log
+- League choice is remembered

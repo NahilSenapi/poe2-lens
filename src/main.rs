@@ -1,0 +1,2453 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod castles;
+mod item;
+#[macro_use]
+mod log;
+mod overlay;
+mod playstation;
+mod scan;
+mod screen;
+mod session;
+mod settings;
+mod stash;
+mod theme;
+mod trade;
+
+use anyhow::Context;
+use castles::Castle;
+use eframe::egui::{self, Align, Color32, Frame, Layout, RichText, vec2};
+use item::{Db, Item};
+use overlay::Window;
+use screen::Picture;
+use session::{Gain, Session, Summary};
+use settings::{Controller, Hotkey, Pad, Settings, Side};
+use stash::{Stack, Tracker};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        mpsc::{Receiver, Sender, channel},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use trade::{Answer, ExchangePrice, Quote};
+
+const NOT_AFFILIATED: &str =
+    "This product isn't affiliated with or endorsed by Grinding Gear Games in any way.";
+const SIZES: [(f32, &str); 4] = [(0.85, "85%"), (1.0, "100%"), (1.15, "115%"), (1.3, "130%")];
+const OPACITIES: [u8; 6] = [100, 90, 80, 70, 60, 50];
+/// The website itself refreshes the castles about this often.
+const CASTLES_LIFETIME: Duration = Duration::from_secs(4 * 60);
+/// Height of the dashboard's own title bar.
+const BAR: f32 = 50.0;
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const DOWNLOADS: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases");
+const HISTORY_FILE: &str = "sessions.json";
+/// How close to this item's rolls a listing must be.
+const ROLLS: [(f64, &str); 3] = [(1.0, "Same rolls"), (0.9, "Broad (-10%)"), (0.75, "Wide (-25%)")];
+
+enum Event {
+    Loaded(anyhow::Result<(Vec<String>, Db)>),
+    Overlay(overlay::Event),
+    /// Carries the number of the search it answers, so late answers can be dropped.
+    Found(u64, anyhow::Result<Answer>),
+    Read(Reading),
+    /// Carries the league. `None` if it has no castles.
+    Castles(String, anyhow::Result<Option<Vec<Castle>>>),
+    /// The newest version, `None` if GitHub shows none.
+    Update(anyhow::Result<Option<String>>),
+}
+
+/// What one picture of the game showed.
+struct Reading {
+    league: String,
+    taken: Instant,
+    gold: Option<u64>,
+    xp: Option<f64>,
+    /// The tab's name and contents.
+    stash: Option<(&'static str, Vec<Stack>)>,
+    ritual: Option<Vec<Stack>>,
+    error: Option<anyhow::Error>,
+}
+
+enum Request {
+    Load,
+    Search {
+        number: u64,
+        league: String,
+        query: serde_json::Value,
+        unique: bool,
+        exchange: Option<String>,
+    },
+    Read {
+        league: String,
+        taken: Instant,
+        picture: Picture,
+    },
+    Castles(String),
+    Update,
+}
+
+enum Search {
+    Idle,
+    Running,
+    Done(anyhow::Result<Answer>),
+}
+
+enum Update {
+    NotAsked,
+    Asking,
+    Done(anyhow::Result<Option<String>>),
+}
+
+/// The dashboard's pages, as listed in its menu.
+const PAGES: [(Tab, &str); 7] = [
+    (Tab::Home, "Home"),
+    (Tab::Price, "Price check"),
+    (Tab::Stash, "Stash"),
+    (Tab::Session, "Session"),
+    (Tab::League, "League"),
+    (Tab::Settings, "Settings"),
+    (Tab::About, "About"),
+];
+
+fn pages() -> impl Iterator<Item = (Tab, &'static str)> {
+    PAGES.into_iter().filter(|(tab, _)| stash::ON || *tab != Tab::Stash)
+}
+
+/// Drops the last column, which is the profit, while the stash is off.
+fn with_profit<T>(columns: &[T]) -> &[T] {
+    &columns[..columns.len() - usize::from(!stash::ON)]
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Home,
+    Price,
+    Stash,
+    Session,
+    League,
+    Settings,
+    About,
+}
+
+impl Tab {
+    fn of(window: Window) -> Self {
+        match window {
+            Window::Price => Self::Price,
+            Window::Stash => Self::Stash,
+            Window::Session | Window::Tracker => Self::Session,
+            Window::League => Self::League,
+        }
+    }
+}
+
+struct App {
+    events: Receiver<Event>,
+    requests: Sender<Request>,
+    hotkeys: overlay::Hotkeys,
+    /// The dashboard's page.
+    tab: Tab,
+    session: Option<Session>,
+    settings: Settings,
+    autostart: bool,
+    start_hidden: bool,
+    /// Whether the windows over the game were found.
+    attached: bool,
+    quitting: bool,
+    /// While a window is dragged: how far the mouse is from the window's corner.
+    grip: Option<(i32, i32)>,
+    controller: Option<Controller>,
+    /// How far the controller scrolled each window since it was last drawn; the dashboard is last.
+    scroll: [f32; Window::ALL.len() + 1],
+    history: Vec<Summary>,
+    tracker: Tracker,
+    worth: stash::Worth,
+    /// The tab the last reading replaced: its name and what it held.
+    replaced: Option<(String, stash::Tab)>,
+    /// The last ritual window read, shown until the next price check.
+    ritual: Option<Vec<Stack>>,
+    /// How reading the screen went, shown under the tabs.
+    status: Option<String>,
+    /// A picture is being read.
+    reading: bool,
+    db: Option<Db>,
+    leagues: Vec<String>,
+    league: String,
+    load_error: Option<String>,
+    copied: Option<String>,
+    item: Option<Item>,
+    notice: Option<&'static str>,
+    tolerance: f64,
+    search: Search,
+    search_number: u64,
+    /// The league whose castles were last asked for, and when.
+    castles_asked: Option<(String, Instant)>,
+    /// The answer to that. `None` while waiting for it.
+    castles: Option<anyhow::Result<Option<Vec<Castle>>>>,
+    update: Update,
+}
+
+fn main() -> eframe::Result {
+    if overlay::already_running() {
+        return Ok(());
+    }
+    if let Some(dir) = log::dir() {
+        log::start(&dir);
+    }
+    log!("--- PoE2 Lens {} started, {}", env!("CARGO_PKG_VERSION"), overlay::computer());
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"));
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(overlay::TITLE)
+            .with_icon(icon.expect("bundled file is valid"))
+            .with_inner_size([1000.0, 830.0])
+            .with_min_inner_size([680.0, 560.0])
+            .with_decorations(false),
+        centered: true,
+        ..Default::default()
+    };
+    let ended = eframe::run_native(
+        overlay::TITLE,
+        options,
+        Box::new(|cc| Ok(Box::new(Shared(Arc::new(Mutex::new(App::new(cc)?)))))),
+    );
+    // Without this line, the app was stopped from outside or crashed.
+    log!("--- ended: {ended:?}");
+    ended
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> anyhow::Result<Self> {
+        theme::apply(&cc.egui_ctx);
+        let (event_tx, events) = channel();
+        let (requests, request_rx) = channel();
+
+        let (tx, ctx) = (event_tx.clone(), cc.egui_ctx.clone());
+        thread::spawn(move || {
+            let mut client = trade::Client::new();
+            let mut waiting = VecDeque::new();
+            while let Some(request) = next_request(&mut waiting, &request_rx) {
+                let what = match &request {
+                    Request::Load => "load trade data",
+                    Request::Search { .. } => "price check",
+                    Request::Read { .. } => "read picture",
+                    Request::Castles(_) => "load castles",
+                    Request::Update => "look for an update",
+                };
+                let started = Instant::now();
+                let event = match request {
+                    Request::Load => Event::Loaded(client.load()),
+                    Request::Search { number, league, query, unique, exchange } => {
+                        Event::Found(number, answer(&mut client, &league, &query, unique, exchange))
+                    }
+                    Request::Read { league, taken, picture } => {
+                        Event::Read(read_picture(&mut client, league, taken, &picture))
+                    }
+                    Request::Castles(league) => {
+                        let castles = client.castles(&league);
+                        Event::Castles(league, castles)
+                    }
+                    Request::Update => Event::Update(client.newest_version()),
+                };
+                log!("{what}: took {} ms", started.elapsed().as_millis());
+                let _ = tx.send(event);
+                ctx.request_repaint();
+            }
+        });
+        let _ = requests.send(Request::Load);
+
+        let ctx = cc.egui_ctx.clone();
+        let settings = Settings::load();
+        log_start(cc, &settings);
+        let (autostart, current) = overlay::autostart();
+        if autostart && !current {
+            // This version was started by hand, so it is the one to start from now on.
+            let _ = overlay::set_autostart(true);
+        }
+        let hotkeys = overlay::start(window_handle(cc)?, config(&settings), move |event| {
+            let _ = event_tx.send(Event::Overlay(event));
+            ctx.request_repaint();
+        });
+
+        Ok(Self {
+            events,
+            requests,
+            hotkeys,
+            tab: Tab::Home,
+            session: None,
+            settings,
+            autostart,
+            start_hidden: std::env::args().any(|arg| arg == overlay::HIDDEN),
+            attached: false,
+            quitting: false,
+            grip: None,
+            controller: None,
+            scroll: Default::default(),
+            history: load_json(HISTORY_FILE),
+            tracker: Tracker::load(),
+            worth: stash::Worth::load(),
+            replaced: None,
+            ritual: None,
+            status: None,
+            reading: false,
+            db: None,
+            leagues: Vec::new(),
+            league: String::new(),
+            load_error: None,
+            copied: None,
+            item: None,
+            notice: None,
+            tolerance: 0.9,
+            search: Search::Idle,
+            search_number: 0,
+            castles_asked: None,
+            castles: None,
+            update: Update::NotAsked,
+        })
+    }
+
+    fn handle(&mut self, event: Event) {
+        log_event(&event);
+        match event {
+            Event::Loaded(Ok((leagues, db))) => {
+                let saved = league_file().and_then(|file| std::fs::read_to_string(file).ok());
+                // A saved league disappears when it ends; the site lists the current one first.
+                self.league = saved
+                    .filter(|league| leagues.contains(league))
+                    .unwrap_or_else(|| leagues[0].clone());
+                self.leagues = leagues;
+                self.db = Some(db);
+                self.read_copied();
+            }
+            Event::Loaded(Err(error)) => self.load_error = Some(format!("{error:#}")),
+            Event::Overlay(overlay::Event::Game(log)) => {
+                if self.session.as_ref().is_none_or(|s| *s.log() != log) {
+                    self.session = Some(Session::new(log));
+                }
+                self.store_session();
+            }
+            Event::Overlay(overlay::Event::Closed) => {
+                self.store_session();
+                // Its clock would go on.
+                self.session = None;
+                self.tab = Tab::Home;
+            }
+            Event::Overlay(overlay::Event::Controller(controller)) => self.controller = controller,
+            Event::Overlay(overlay::Event::Scroll { dashboard: true, by }) => {
+                self.scroll[Window::ALL.len()] += by;
+            }
+            Event::Overlay(overlay::Event::Scroll { dashboard: false, by }) => {
+                for window in Window::ALL.into_iter().filter(|w| self.hotkeys.is_open(*w)) {
+                    self.scroll[window as usize] += by;
+                }
+            }
+            Event::Overlay(overlay::Event::Page { next }) => {
+                let at = pages().position(|(tab, _)| tab == self.tab).unwrap_or(0);
+                let to = if next { at + 1 } else { at.saturating_sub(1) };
+                self.tab = pages().nth(to).map_or(self.tab, |(tab, _)| tab);
+            }
+            Event::Overlay(overlay::Event::Idle) => {
+                self.store_session();
+                self.tab = Tab::Home;
+            }
+            Event::Overlay(overlay::Event::Copied(text)) => {
+                if text.is_some() || self.settings.second_screen {
+                    self.tab = Tab::Price;
+                }
+                self.ritual = None;
+                self.status = None;
+                self.copied = Some(text.unwrap_or_default());
+                self.read_copied();
+            }
+            Event::Found(number, result) if number == self.search_number => {
+                self.search = Search::Done(result);
+            }
+            Event::Found(..) => {}
+            Event::Overlay(overlay::Event::Pictured(Ok(_))) if self.league.is_empty() => {
+                self.status = Some("Still loading the leagues. Try again in a moment.".to_owned());
+                self.hotkeys.show(Window::Session, None);
+            }
+            // Each takes up to 33 MB, so they must not pile up while the network is slow.
+            Event::Overlay(overlay::Event::Pictured(Ok(_))) if self.reading => {}
+            Event::Overlay(overlay::Event::Pictured(Ok(picture))) => {
+                self.reading = true;
+                self.status = Some("Reading the screen...".to_owned());
+                let league = self.league.clone();
+                let _ =
+                    self.requests.send(Request::Read { league, taken: Instant::now(), picture });
+            }
+            Event::Overlay(overlay::Event::Pictured(Err(error))) => {
+                self.status = Some(format!("{error:#}"));
+                self.hotkeys.show(Window::Session, None);
+            }
+            Event::Overlay(overlay::Event::Taken(hotkey)) => {
+                self.status = Some(format!(
+                    "Another app uses {}. Pick a different hotkey in Settings.",
+                    hotkey.label()
+                ));
+            }
+            Event::Read(reading) => {
+                self.reading = false;
+                self.keep(reading);
+            }
+            Event::Update(newest) => self.update = Update::Done(newest),
+            Event::Castles(league, castles) => {
+                if self.castles_asked.as_ref().is_some_and(|(asked, _)| *asked == league) {
+                    self.castles = Some(castles);
+                }
+            }
+        }
+    }
+
+    fn keep(&mut self, reading: Reading) {
+        let mut found = Vec::new();
+        if let Some(gold) = reading.gold {
+            found.push(format!("{} gold", thousands(gold as f64)));
+        }
+        if let Some(xp) = reading.xp {
+            found.push(format!("XP bar {:.1}%", xp * 100.0));
+        }
+        if let Some(session) = &mut self.session {
+            // Brings in level-ups. The Session tab shows the error if the log cannot be read.
+            let _ = session.update();
+            session.record(reading.taken, reading.gold, reading.xp, &self.settings.character);
+        }
+        let mut window = Window::Session;
+        let mut error = reading.error;
+        self.replaced = None;
+        if let Some((kind, stacks)) = reading.stash {
+            let now = stash::unix_time();
+            let (name, before) = self.tracker.record(&reading.league, kind, stacks.clone(), now);
+            if let Some(session) = &mut self.session {
+                session.record_stash(&name, &stacks);
+            }
+            found.push(format!("{name} tab"));
+            self.replaced = before.map(|tab| (name, tab));
+            if let Err(e) = self.store_stash(&reading.league) {
+                error = Some(e.context("Cannot save the stash value"));
+            }
+            window = Window::Stash;
+        }
+        if let Some(items) = reading.ritual {
+            found.push("ritual window".to_owned());
+            self.ritual = Some(items);
+            window = Window::Price;
+        }
+        self.tab = Tab::of(window);
+        self.hotkeys.show(window, None);
+        self.store_session();
+        self.status = Some(match (error, found.is_empty()) {
+            (Some(error), _) => format!("{error:#}"),
+            (None, false) => format!("Read: {}", found.join(", ")),
+            (None, true) => format!(
+                "Found nothing to read. Open {}the ritual window or your inventory, and keep the cursor off items.",
+                if stash::ON { "a special stash tab, " } else { "" }
+            ),
+        });
+    }
+
+    /// The user says the last reading was not of the tab it replaced.
+    fn separate_tab(&mut self) {
+        let Some((name, before)) = self.replaced.take() else { return };
+        let Some(new) = self.tracker.separate(&self.league, &name, before) else { return };
+        let tabs = self.tracker.tabs(&self.league);
+        if let (Some(session), Some(tab)) = (&mut self.session, tabs.and_then(|t| t.get(&new))) {
+            session.correct_stash(&new, &tab.stacks);
+        }
+        self.status = Some(format!("Saved as {new}"));
+        self.save_stash();
+        self.store_session();
+    }
+
+    fn store_stash(&mut self, league: &str) -> anyhow::Result<()> {
+        self.worth.record(&self.tracker, league, today());
+        self.tracker.save()?;
+        self.worth.save()
+    }
+
+    fn save_stash(&mut self) {
+        if let Err(error) = self.store_stash(&self.league.clone()) {
+            self.status = Some(format!("Cannot save the stash value: {error:#}"));
+        }
+    }
+
+    /// Writes the running session to the history, so little is lost if the app is stopped.
+    fn store_session(&mut self) {
+        let Some(session) = &mut self.session else { return };
+        // The Session tab shows the error if the log cannot be read.
+        let _ = session.update();
+        session::remember(&mut self.history, session.summary(overlay::ticks()));
+        if let Err(error) = save_json(HISTORY_FILE, &self.history) {
+            log!("cannot save the session: {error:#}");
+            self.status = Some(format!("Cannot save the session: {error:#}"));
+        }
+    }
+
+    /// Waits for the trade data if an item was copied before it arrived.
+    fn read_copied(&mut self) {
+        let Some(db) = &self.db else { return };
+        let Some(text) = self.copied.take() else { return };
+        self.search = Search::Idle;
+        self.search_number += 1;
+        self.item = item::parse(&text, db);
+        match &mut self.item {
+            Some(item) => {
+                log!("item: {item:?}");
+                self.notice = None;
+                trade::select_defaults(item);
+                self.start_search();
+            }
+            None => self.notice = Some("No item under the cursor."),
+        }
+    }
+
+    fn start_search(&mut self) {
+        let Some(item) = &self.item else { return };
+        self.search_number += 1;
+        self.search = Search::Running;
+        let query = trade::query(item, self.tolerance);
+        log!("search {} in {}: {query}", self.search_number, self.league);
+        let _ = self.requests.send(Request::Search {
+            number: self.search_number,
+            league: self.league.clone(),
+            query,
+            unique: item.rarity == "Unique",
+            exchange: (item.category.is_none() && item.name.is_empty()).then(|| item.base.clone()),
+        });
+    }
+
+    /// The strip at the top of a window over the game.
+    fn strip(&mut self, ui: &mut egui::Ui, window: Window) {
+        let windows: Vec<_> = [
+            (Window::Price, "Price"),
+            (Window::Stash, "Stash"),
+            (Window::Session, "Session"),
+            (Window::League, "League"),
+        ]
+        .into_iter()
+        .filter(|(other, _)| stash::ON || *other != Window::Stash)
+        .collect();
+        let doors: Vec<_> = windows
+            .iter()
+            .map(|&(other, label)| match self.hotkeys.is_open(other) {
+                _ if other == window => (label, theme::Door::Here),
+                true => (label, theme::Door::Open),
+                false => (label, theme::Door::Closed),
+            })
+            .collect();
+        let (clicked, strip) = theme::doors(ui, &doors);
+        self.drag(window, &strip);
+        if let Some(i) = clicked {
+            if doors[i].1 == theme::Door::Open {
+                self.hotkeys.hide(windows[i].0);
+            } else {
+                self.hotkeys.show(windows[i].0, Some(window));
+            }
+        }
+        let corner =
+            strip.rect.with_min_x(strip.rect.right() - 98.0).with_max_y(ui.min_rect().top() + 30.0);
+        let layout = Layout::right_to_left(Align::Center);
+        // Not a scope, which would move the page up to right below it.
+        let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(corner).layout(layout));
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if theme::close(ui).on_hover_text("Close (Esc closes all)").clicked() {
+            self.hotkeys.hide(window);
+        }
+        if theme::key(ui, "Home").on_hover_text("Open the dashboard").clicked() {
+            self.tab = Tab::Home;
+            self.hotkeys.show_dashboard(true);
+        }
+    }
+
+    /// Moves the window along with the mouse, and remembers where it was left. Windows' own way of
+    /// dragging would take focus from the game.
+    fn drag(&mut self, window: Window, handle: &egui::Response) {
+        let mouse = overlay::cursor();
+        if handle.drag_started() {
+            let (x, y) = self.hotkeys.position(window);
+            self.grip = Some((mouse.0 - x, mouse.1 - y));
+        }
+        let Some(grip) = self.grip.filter(|_| handle.dragged() || handle.drag_stopped()) else {
+            return;
+        };
+        let place = (mouse.0 - grip.0, mouse.1 - grip.1);
+        self.hotkeys.move_to(window, place);
+        if handle.drag_stopped() {
+            self.grip = None;
+            self.settings.places[window as usize] = Some(place);
+            self.save_settings();
+        }
+    }
+
+    fn league_choice(&mut self, ui: &mut egui::Ui) {
+        if self.leagues.is_empty() {
+            return;
+        }
+        let before = self.league.clone();
+        let menu = egui::ComboBox::from_id_salt("league")
+            .selected_text(&self.league)
+            .width(ui.available_width() - 16.0)
+            .show_ui(ui, |ui| {
+                for league in &self.leagues {
+                    ui.selectable_value(&mut self.league, league.clone(), league);
+                }
+            });
+        theme::polish(ui, &menu.response);
+        if self.league != before {
+            save_league(&self.league);
+            self.start_search();
+        }
+    }
+
+    fn price_tab(&mut self, ui: &mut egui::Ui) {
+        let (check, read) = (self.settings.check.label(), self.settings.read.label());
+        if let Some(items) = &self.ritual {
+            ritual_items(ui, items, &check);
+            return;
+        }
+        if let Some(error) = self.load_error.clone() {
+            theme::section(ui, |ui| {
+                ui.colored_label(theme::ERROR, error);
+                if theme::main_button(ui, true, "Try again").clicked() {
+                    self.load_error = None;
+                    let _ = self.requests.send(Request::Load);
+                }
+            });
+            return;
+        }
+        if self.db.is_none() {
+            theme::section(ui, |ui| waiting(ui, "Loading trade data"));
+            return;
+        }
+        let Some(item) = &mut self.item else {
+            theme::title(ui, &["Ready"], theme::TEXT);
+            theme::section(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    if let Some(notice) = self.notice {
+                        ui.label(notice);
+                    }
+                    ui.label(format!("In game, hover an item and press {check}."));
+                    ui.label(format!(
+                        "For a {}ritual window, press {read}.",
+                        if stash::ON { "stash tab or a " } else { "" }
+                    ));
+                    theme::divider(ui);
+                    ui.colored_label(
+                        theme::MUTED,
+                        "The game must run in Windowed or Windowed Fullscreen mode.",
+                    );
+                    ui.add_space(6.0);
+                    // Grinding Gear Games asks for this sentence.
+                    ui.colored_label(theme::MUTED, NOT_AFFILIATED);
+                });
+            });
+            return;
+        };
+
+        let names = [item.name.as_str(), item.base.as_str()];
+        let names = if item.name.is_empty() { &names[1..] } else { &names[..] };
+        theme::title(ui, names, theme::rarity(&item.rarity));
+        let deadly = &mut self.settings.deadly;
+        let before = deadly.len();
+        theme::section(ui, |ui| item_details(ui, item, &mut self.tolerance, deadly));
+        if deadly.len() != before {
+            self.save_settings();
+        }
+        let Some(item) = &self.item else { return };
+
+        ui.add_space(4.0);
+        // An exchange price is already the whole answer.
+        if !matches!(self.search, Search::Done(Ok(Answer::Exchange(_)))) {
+            let fits = trade::cost(item) <= trade::MAX_COST;
+            let search = theme::main_button(ui, fits, "Search").clicked();
+            if !fits {
+                ui.colored_label(
+                    theme::MUTED,
+                    "Too many filters for a search without login. Clear some, or open it on the trade site.",
+                );
+            }
+            if search {
+                self.start_search();
+            }
+            ui.add_space(4.0);
+        }
+        theme::section(ui, |ui| self.results(ui));
+        ui.vertical_centered(|ui| {
+            if theme::key(ui, "Open on trade site").clicked()
+                && let Some(item) = &self.item
+            {
+                let query = trade::query(item, self.tolerance);
+                overlay::open_url(&trade::site_url(&self.league, &query));
+            }
+            if theme::key(ui, "Open on the wiki").clicked()
+                && let Some(item) = &self.item
+            {
+                let name = match item.rarity.as_str() {
+                    "Unique" if !item.name.is_empty() => &item.name,
+                    _ => item.base.split(" (").next().unwrap_or_default(),
+                };
+                overlay::open_url(&trade::wiki_url(name));
+            }
+        });
+    }
+
+    fn results(&self, ui: &mut egui::Ui) {
+        let results = match &self.search {
+            Search::Idle | Search::Running => return waiting(ui, "Searching"),
+            Search::Done(Err(error)) => {
+                ui.colored_label(theme::ERROR, format!("{error:#}"));
+                return;
+            }
+            Search::Done(Ok(Answer::Exchange(price))) => return self.exchange(ui, *price),
+            Search::Done(Ok(Answer::Listings(results))) => results,
+        };
+        if results.listings.is_empty() {
+            ui.label(match results.total {
+                0 => "No listings match. Clear a mod or accept lower rolls.",
+                _ => {
+                    "The cheapest matches are all uniques. Select different mods or the exact base."
+                }
+            });
+            return;
+        }
+        let total = match results.total {
+            // The site stops counting here.
+            100_000.. => "100,000+".to_owned(),
+            total => total.to_string(),
+        };
+        ui.vertical_centered(|ui| {
+            ui.label("Cheapest listing");
+            theme::figure(ui, &results.listings[0].price);
+            ui.colored_label(theme::MUTED, format!("{total} listings match"));
+        });
+        ui.add_space(4.0);
+        theme::row_header(ui, &[(0.0, "Price"), (0.45, "Item level"), (0.72, "Listed")]);
+        for listing in &results.listings {
+            let level = match listing.item_level {
+                0 => "-".to_owned(),
+                level => level.to_string(),
+            };
+            theme::row(
+                ui,
+                &[
+                    (0.0, theme::bold(&listing.price, 15.0)),
+                    (0.45, level.into()),
+                    (0.72, listing.listed.as_str().into()),
+                ],
+            );
+        }
+    }
+
+    fn exchange(&self, ui: &mut egui::Ui, Quote { price, trend }: Quote) {
+        let stack = self.item.as_ref().and_then(|item| item.stack).unwrap_or(1);
+        ui.vertical_centered(|ui| {
+            ui.label("Currency exchange price");
+            theme::figure(ui, price_text(price));
+            if stack > 1 {
+                ui.label(format!("Stack of {stack}: {}", price_text(price * f64::from(stack))));
+            }
+            if let Some(trend) = trend {
+                ui.colored_label(
+                    trend_color(trend),
+                    format!("{trend:+.1}% against divine in 7 days"),
+                );
+            }
+            ui.colored_label(theme::MUTED, "From poe.ninja, up to an hour old");
+        });
+    }
+
+    /// The player's progress at a glance.
+    fn home_tab(&mut self, ui: &mut egui::Ui) {
+        if let Some(session) = &mut self.session {
+            // The Session page shows the error if the log cannot be read.
+            let _ = session.update();
+            // Rarely if it cannot be seen during play: this also runs while the dashboard is hidden.
+            let pause = if self.settings.second_screen { 1 } else { 10 };
+            ui.ctx().request_repaint_after(Duration::from_secs(pause));
+        }
+        let level = format!("Level {}", self.settings.level);
+        match (self.settings.character.as_str(), self.settings.level) {
+            ("", 0) => theme::title(ui, &["Your progress"], theme::TEXT),
+            ("", _) => theme::title(ui, &[&level], theme::TEXT),
+            (name, 0) => theme::title(ui, &[name], theme::TEXT),
+            (name, _) => theme::title(ui, &[name, &level], theme::TEXT),
+        }
+        let current = self.session.as_ref().map(|s| s.summary(overlay::ticks()));
+        let started = current.as_ref().map(|s| s.started);
+        let past = self.history.iter().filter(|s| Some(s.started) != started);
+        let sessions: Vec<_> = past.chain(&current).filter(|s| s.maps > 0).collect();
+        let Some(last) = sessions.last() else {
+            theme::section(ui, |ui| {
+                ui.label("Your maps and playtime show up here once you play.");
+                ui.label(format!(
+                    "In the game, press {} over an item for its price, and {} to read your gold and XP.",
+                    self.settings.check.label(),
+                    self.settings.read.label()
+                ));
+            });
+            self.stash_chart(ui);
+            return;
+        };
+        theme::section(ui, |ui| recent_days(ui, &sessions));
+        ui.add_space(4.0);
+        let or_dash = |text: Option<String>| text.unwrap_or("-".to_owned());
+        let session_facts = |ui: &mut egui::Ui| {
+            ui.label(if current.is_some() { "This session" } else { "Last session" });
+            let latest = self.session.as_ref().and_then(|s| s.latest(overlay::ticks()));
+            if let Some((run, time, _)) = latest {
+                let time = theme::bold(clock(time), 15.0);
+                theme::row(ui, &[(0.0, run.name.as_str().into()), (0.6, time)]);
+            }
+            for (label, value) in with_profit(&[
+                ("Maps", last.maps.to_string()),
+                ("Time in maps", clock(Duration::from_secs(last.map_seconds))),
+                ("XP per hour", or_dash(last.xp_per_hour.map(xp_change))),
+                ("Gold per hour", or_dash(last.gold_per_hour.map(signed))),
+                ("Profit", or_dash(last.profit.map(divine_change))),
+            ]) {
+                theme::row(ui, &[(0.0, (*label).into()), (0.6, theme::bold(value, 15.0))]);
+            }
+        };
+        if stash::ON {
+            ui.columns(2, |columns| {
+                theme::section(&mut columns[0], session_facts);
+                theme::section(&mut columns[1], |ui| self.stash_summary(ui));
+            });
+        } else {
+            theme::section(ui, session_facts);
+        }
+        ui.add_space(4.0);
+        self.stash_chart(ui);
+        self.past_sessions(ui, 5);
+    }
+
+    fn stash_chart(&self, ui: &mut egui::Ui) {
+        if !stash::ON {
+            return;
+        }
+        let days = self.worth.days(&self.league);
+        let Some(&(first, _)) = days.first() else { return };
+        theme::section(ui, |ui| {
+            ui.label("Stash value over time, in divine");
+            if days.len() < 2 {
+                ui.colored_label(
+                    theme::MUTED,
+                    "The chart starts once you have read your stash on two different days.",
+                );
+                return;
+            }
+            let today = today();
+            let points: Vec<_> = days
+                .iter()
+                .map(|(day, value)| theme::Point {
+                    at: (day - first) as f32 / (today - first).max(1) as f32,
+                    value: *value,
+                    details: format!("{}\n{value:.2} divine", days_ago(today - day)),
+                })
+                .collect();
+            theme::line(ui, &points, [&days_ago(today - first), "Today"]);
+        });
+        ui.add_space(4.0);
+    }
+
+    fn stash_summary(&self, ui: &mut egui::Ui) {
+        ui.label("Stash value");
+        let Some(tabs) = self.tracker.tabs(&self.league) else {
+            let read = self.settings.read.label();
+            ui.colored_label(
+                theme::MUTED,
+                format!("Open a stash tab in the game and press {read}."),
+            );
+            return;
+        };
+        theme::figure(ui, price_text(tabs.values().map(stash::Tab::value).sum()));
+        let changes: Vec<f64> = tabs.values().filter_map(stash::Tab::change).collect();
+        if !changes.is_empty() {
+            let change = changes.iter().sum::<f64>();
+            ui.colored_label(theme::MUTED, format!("{change:+.2} divine in 24 hours"));
+        }
+        let mut stacks: Vec<_> = tabs.values().flat_map(|tab| &tab.stacks).collect();
+        stacks.sort_by(|a, b| b.value().divine.total_cmp(&a.value().divine));
+        for stack in stacks.into_iter().take(3) {
+            theme::row(
+                ui,
+                &[
+                    (0.0, stack.name.as_str().into()),
+                    (0.6, theme::bold(short_price(stack.value()), 15.0)),
+                ],
+            );
+        }
+    }
+
+    fn stash_tab(&mut self, ui: &mut egui::Ui) {
+        let Some(tabs) = self.tracker.tabs(&self.league) else {
+            theme::section(ui, |ui| {
+                ui.label(format!(
+                    "Open a currency, essence, rune or other special stash tab and press {}. Do this once per tab.",
+                    self.settings.read.label()
+                ));
+            });
+            return;
+        };
+        let mut separate = false;
+        if let Some((name, _)) = self.replaced.as_ref().filter(|(name, _)| tabs.contains_key(name))
+        {
+            let text = format!("That was another tab, not {name}");
+            separate = theme::key(ui, &text).clicked();
+        }
+        let mut remove = None;
+        let total: ExchangePrice = tabs.values().map(stash::Tab::value).sum();
+        theme::title(ui, &["Stash value"], theme::TEXT);
+        theme::section(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                theme::figure(ui, price_text(total));
+                let changes: Vec<f64> = tabs.values().filter_map(stash::Tab::change).collect();
+                if !changes.is_empty() {
+                    let change = changes.iter().sum::<f64>();
+                    ui.colored_label(theme::MUTED, format!("{change:+.2} divine in 24 hours"));
+                }
+            });
+        });
+        ui.add_space(4.0);
+        theme::section(ui, |ui| {
+            theme::row_header(ui, &[(0.0, "Tab"), (0.33, "Value"), (0.56, "24 h"), (0.72, "Read")]);
+            for (name, tab) in tabs {
+                let change = tab.change().map_or("-".to_owned(), |c| format!("{c:+.2}"));
+                let row = theme::row(
+                    ui,
+                    &[
+                        (0.0, name.as_str().into()),
+                        (0.33, theme::bold(short_price(tab.value()), 15.0)),
+                        (0.56, change.into()),
+                        (0.72, age(stash::unix_time().saturating_sub(tab.read_at())).into()),
+                    ],
+                );
+                let corner = egui::Rect::from_min_max(row.right_top() - vec2(28.0, 0.0), row.max);
+                if ui.put(corner, theme::close).on_hover_text("Forget this tab").clicked() {
+                    remove = Some(name.clone());
+                }
+            }
+        });
+        ui.add_space(4.0);
+        theme::section(ui, |ui| {
+            let mut all: BTreeMap<&str, Stack> = BTreeMap::new();
+            // Oldest first, so the newest price is the one that stays.
+            let mut by_age: Vec<_> = tabs.values().collect();
+            by_age.sort_by_key(|tab| tab.read_at());
+            for stack in by_age.into_iter().flat_map(|tab| &tab.stacks) {
+                let count = all.get(stack.name.as_str()).map_or(0, |known| known.count);
+                all.insert(&stack.name, Stack { count: count + stack.count, ..stack.clone() });
+            }
+            stack_rows(ui, all.values());
+        });
+        ui.colored_label(
+            theme::MUTED,
+            "Values are from when each tab was read. Slots that take any item are not counted.",
+        );
+        if separate {
+            self.separate_tab();
+        }
+        if let Some(name) = remove {
+            self.tracker.remove(&self.league, &name);
+            self.replaced = None;
+            self.save_stash();
+        }
+    }
+
+    fn session_tab(&mut self, ui: &mut egui::Ui, past: usize) {
+        let Some(session) = &mut self.session else {
+            theme::title(ui, &["Session"], theme::TEXT);
+            theme::section(ui, |ui| {
+                ui.label("Waiting for Path of Exile 2 to start.");
+            });
+            self.past_sessions(ui, past);
+            return;
+        };
+        if let Err(error) = session.update() {
+            theme::section(ui, |ui| {
+                let log = session.log().display();
+                ui.colored_label(theme::ERROR, format!("Cannot read {log}: {error}"));
+            });
+            return;
+        }
+        let logged = session.levels.get(&self.settings.character).copied().unwrap_or(0);
+        // The log may lack the newest level, so it only ever raises what the user picked.
+        let mut level_changed = logged > self.settings.level;
+        self.settings.level = self.settings.level.max(logged);
+        let runs: Vec<_> = session.runs(overlay::ticks()).collect();
+        let total: Duration = runs.iter().map(|(_, time, _)| *time).sum();
+        theme::title(ui, &["Time in maps"], theme::TEXT);
+        theme::section(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                theme::figure(ui, clock(total));
+                let started = clock(session.started.elapsed());
+                ui.colored_label(theme::MUTED, format!("Session length {started}"));
+                if let Some(average) = total.checked_div(runs.len() as u32) {
+                    let average = clock(average);
+                    ui.colored_label(theme::MUTED, format!("{average} average per map"));
+                }
+            });
+        });
+        ui.add_space(4.0);
+        let read = self.settings.read.label();
+        theme::section(ui, |ui| gains(ui, session, runs.len(), &read));
+        ui.add_space(4.0);
+        theme::section(ui, |ui| level_changed |= xp_penalty(ui, session, &mut self.settings));
+        ui.add_space(4.0);
+        theme::section(ui, |ui| {
+            if runs.is_empty() {
+                ui.label("Enter a map to start timing. Towns and hideouts do not count.");
+                return;
+            }
+            theme::row_header(
+                ui,
+                with_profit(&[(0.0, "Area"), (0.42, "Level"), (0.56, "Time"), (0.74, "Profit")]),
+            );
+            for (run, time, profit) in &runs {
+                let profit = profit.map_or("-".to_owned(), divine_change);
+                theme::row(
+                    ui,
+                    with_profit(&[
+                        (0.0, run.name.as_str().into()),
+                        (0.42, run.level.to_string().into()),
+                        (0.56, theme::bold(clock(*time), 15.0)),
+                        (0.74, profit.into()),
+                    ]),
+                );
+            }
+        });
+        drop(runs);
+        if level_changed {
+            self.save_settings();
+        }
+        ui.add_space(4.0);
+        if theme::main_button(ui, true, "Start new session").clicked() {
+            self.store_session();
+            if let Some(session) = &mut self.session {
+                session.reset();
+            }
+        }
+        ui.add_space(4.0);
+        self.past_sessions(ui, past);
+        ui.colored_label(
+            theme::MUTED,
+            format!("Time comes from the game's Client.txt log, the rest from the screen when you press {read}. Neither leaves your computer."),
+        );
+        // Only while this tab is on screen: a hidden panel is never drawn.
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+    }
+
+    /// `all` adds a list of every castle.
+    fn league_tab(&mut self, ui: &mut egui::Ui, all: bool) {
+        if self.league.is_empty() {
+            theme::section(ui, |ui| waiting(ui, "Loading the leagues"));
+            return;
+        }
+        let asked = self.castles_asked.as_ref().filter(|(league, _)| *league == self.league);
+        let age = asked.map(|(_, at)| at.elapsed());
+        if age.is_none_or(|age| age >= CASTLES_LIFETIME) {
+            if age.is_none() {
+                self.castles = None;
+            }
+            self.castles_asked = Some((self.league.clone(), Instant::now()));
+            let _ = self.requests.send(Request::Castles(self.league.clone()));
+        }
+        // Only while this tab is on screen: a hidden panel is never drawn.
+        ui.ctx().request_repaint_after(CASTLES_LIFETIME.saturating_sub(age.unwrap_or_default()));
+
+        theme::title(ui, &["Castles"], theme::TEXT);
+        let castles = match &self.castles {
+            None => {
+                theme::section(ui, |ui| waiting(ui, "Loading the castles"));
+                return;
+            }
+            Some(Err(error)) => {
+                let mut again = false;
+                theme::section(ui, |ui| {
+                    ui.colored_label(theme::ERROR, format!("{error:#}"));
+                    again = theme::main_button(ui, true, "Try again").clicked();
+                });
+                if again {
+                    self.castles_asked = None;
+                    ui.ctx().request_repaint();
+                }
+                return;
+            }
+            Some(Ok(None)) => {
+                theme::section(ui, |ui| {
+                    ui.label(format!("{} has no castles.", self.league));
+                });
+                return;
+            }
+            Some(Ok(Some(castles))) => castles,
+        };
+        theme::section(ui, |ui| {
+            theme::row_header(
+                ui,
+                &[(0.0, "Faction"), (0.36, "Castles"), (0.56, "Attacked"), (0.78, "Destroyed")],
+            );
+            for count in castles::count(castles) {
+                theme::row(
+                    ui,
+                    &[
+                        (0.0, count.faction.into()),
+                        (0.36, theme::bold(count.held.to_string(), 15.0)),
+                        (0.56, count.attacked.to_string().into()),
+                        (0.78, count.destroyed.to_string().into()),
+                    ],
+                );
+            }
+        });
+        ui.add_space(4.0);
+        theme::section(ui, |ui| {
+            let attacked: Vec<_> = castles.iter().filter(|c| c.attacked()).collect();
+            if attacked.is_empty() {
+                ui.label("No castle is under attack.");
+            } else {
+                ui.label("Under attack, weakest first");
+                castle_rows(ui, attacked);
+            }
+        });
+        if all {
+            theme::section(ui, |ui| {
+                ui.label("All castles, weakest first");
+                castle_rows(ui, castles.iter().collect());
+            });
+        }
+        ui.colored_label(
+            theme::MUTED,
+            "From the game's website, a few minutes behind the game. Refreshed every 4 minutes while this tab is open.",
+        );
+    }
+
+    /// The small window that stays during play.
+    fn tracker(&mut self, ui: &mut egui::Ui) {
+        let area = ui.max_rect();
+        let handle = ui.interact(area, ui.scope_id().with("move"), egui::Sense::drag());
+        self.drag(Window::Tracker, &handle);
+        theme::page(ui, ui.clip_rect());
+        if let Some(session) = &mut self.session {
+            // The Session window shows the error if the log cannot be read.
+            let _ = session.update();
+        }
+        ui.spacing_mut().item_spacing.y = 2.0;
+        let latest = self.session.as_ref().and_then(|s| s.latest(overlay::ticks()));
+        let mut close = false;
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                close = theme::close(ui).on_hover_text("Turn off in Settings too").clicked();
+                if let Some((_, time, _)) = latest {
+                    ui.label(theme::bold(clock(time), 18.0));
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let name = latest.map_or("No map yet", |(run, ..)| &run.name);
+                    ui.add(egui::Label::new(theme::heading(name, 20.0)).truncate());
+                });
+            });
+        });
+        let rate = |gain: Option<Gain>| gain.and_then(|gain| gain.per_hour());
+        let (xp, gold) = self.session.as_ref().map_or((None, None), |s| (rate(s.xp), rate(s.gold)));
+        if xp.is_none() && gold.is_none() {
+            let read = self.settings.read.label();
+            ui.colored_label(theme::MUTED, format!("{read} twice for XP and gold"));
+        } else {
+            let or_dash = |text: Option<String>| text.unwrap_or("-".to_owned());
+            for (label, value) in
+                [("XP per hour", xp.map(xp_change)), ("Gold per hour", gold.map(signed))]
+            {
+                ui.horizontal(|ui| {
+                    ui.colored_label(theme::MUTED, label);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(theme::bold(or_dash(value), 16.0));
+                    });
+                });
+            }
+        }
+        if let (level @ 1.., Some((run, ..))) = (self.settings.level, latest) {
+            let (share, color) = xp_share(level, run.level);
+            ui.colored_label(color, format!("{share} of full XP"));
+        }
+        if close {
+            self.settings.tracker = false;
+            self.save_settings();
+        }
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+    }
+
+    /// The newest `count`.
+    fn past_sessions(&self, ui: &mut egui::Ui, count: usize) {
+        let current = self.session.as_ref().map(|s| s.summary(overlay::ticks()).started);
+        let past = self.history.iter().rev().filter(|s| Some(s.started) != current);
+        let past: Vec<_> = past.take(count).collect();
+        if past.is_empty() {
+            return;
+        }
+        theme::section(ui, |ui| {
+            theme::row_header(
+                ui,
+                with_profit(&[
+                    (0.0, "Past"),
+                    (0.16, "Length"),
+                    (0.34, "Maps"),
+                    (0.46, "XP/h"),
+                    (0.62, "Gold/h"),
+                    (0.81, "Profit"),
+                ]),
+            );
+            for s in past {
+                let or_dash = |text: Option<String>| RichText::new(text.unwrap_or("-".into()));
+                theme::row(
+                    ui,
+                    with_profit(&[
+                        (0.0, age(stash::unix_time().saturating_sub(s.started)).into()),
+                        (0.16, clock(Duration::from_secs(s.seconds)).into()),
+                        (0.34, s.maps.to_string().into()),
+                        (0.46, or_dash(s.xp_per_hour.map(xp_change))),
+                        (0.62, or_dash(s.gold_per_hour.map(signed))),
+                        (0.81, or_dash(s.profit.map(|p| format!("{p:+.2}")))),
+                    ]),
+                );
+            }
+        });
+    }
+
+    fn save_settings(&mut self) {
+        log!("settings: {}", settings_text(&self.settings));
+        self.hotkeys.configure(config(&self.settings));
+        if let Err(error) = self.settings.save() {
+            log!("cannot save the settings: {error:#}");
+            self.status = Some(format!("Cannot save the settings: {error:#}"));
+        }
+    }
+
+    fn settings_tab(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+        theme::title(ui, &["Settings"], theme::TEXT);
+        theme::section(ui, |ui| {
+            let settings = &mut self.settings;
+            let (check, read) = (settings.check, settings.read);
+            ui.label("Price the item under the cursor");
+            // Shift would turn the game's Ctrl+C into something else.
+            let simple =
+                |modifiers: u32| modifiers & settings::MODIFIERS[2].0 != settings::MODIFIERS[2].0;
+            hotkey_choice(ui, "check", &mut settings.check, read, simple);
+            ui.add_space(4.0);
+            ui.label(if stash::ON {
+                "Read the stash tab, ritual window, gold and XP"
+            } else {
+                "Read the ritual window, gold and XP"
+            });
+            hotkey_choice(ui, "read", &mut settings.read, check, |_| true);
+            changed |= (check, read) != (settings.check, settings.read);
+            theme::divider(ui);
+
+            changed |= pad_choice(ui, &mut settings.pad, self.controller);
+            theme::divider(ui);
+
+            ui.label("Side of the game that windows open on, until you move them");
+            ui.horizontal(|ui| {
+                for (side, label) in [
+                    (Side::AwayFromCursor, "Away from cursor"),
+                    (Side::Left, "Left"),
+                    (Side::Right, "Right"),
+                ] {
+                    if theme::gem_toggle(ui, settings.side == side, label) {
+                        settings.side = side;
+                        changed = true;
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            ui.label("Text and window size");
+            ui.horizontal(|ui| {
+                for (size, label) in SIZES {
+                    if theme::gem_toggle(ui, settings.size == size, label) {
+                        settings.size = size;
+                        changed = true;
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            ui.label("Opacity of the windows over the game");
+            ui.horizontal(|ui| {
+                for opacity in OPACITIES {
+                    if theme::gem_toggle(ui, settings.opacity == opacity, &format!("{opacity}%")) {
+                        settings.opacity = opacity;
+                        changed = true;
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            if theme::key(ui, "Forget where I moved windows").clicked() {
+                settings.places = overlay::Places::default();
+                changed = true;
+            }
+            theme::divider(ui);
+            if theme::gem_toggle(ui, settings.tracker, "Small tracker during play") {
+                settings.tracker = !settings.tracker;
+                changed = true;
+            }
+            let label = "Second monitor: show everything in the dashboard there";
+            if theme::gem_toggle(ui, settings.second_screen, label) {
+                settings.second_screen = !settings.second_screen;
+                changed = true;
+            }
+            if settings.second_screen {
+                let text = if overlay::has_second_screen() {
+                    "Nothing opens over the game. While it runs, the dashboard moves to the other monitor, and price checks and screen readings show up here."
+                } else {
+                    "Only one monitor is connected, so windows still open over the game."
+                };
+                ui.colored_label(theme::MUTED, text);
+            }
+            let label = "Open the dashboard when I am idle for 5 minutes or close the game";
+            if theme::gem_toggle(ui, settings.dashboard, label) {
+                settings.dashboard = !settings.dashboard;
+                changed = true;
+            }
+            if theme::gem_toggle(ui, self.autostart, "Start with Windows, hidden") {
+                match overlay::set_autostart(!self.autostart) {
+                    Ok(()) => self.autostart = !self.autostart,
+                    Err(e) => self.status = Some(format!("Windows refused the change: {e}")),
+                }
+            }
+        });
+        ui.add_space(4.0);
+        theme::section(ui, |ui| {
+            ui.label("Deadly waystone mods");
+            if self.settings.deadly.is_empty() {
+                ui.colored_label(
+                    theme::MUTED,
+                    format!(
+                        "None yet. Hover a waystone, press {}, and click the gem next to a mod.",
+                        self.settings.check.label()
+                    ),
+                );
+            }
+            let mut remove = None;
+            for wording in &self.settings.deadly {
+                if theme::gem_toggle(ui, true, wording) {
+                    remove = Some(wording.clone());
+                }
+            }
+            if let Some(wording) = remove {
+                self.settings.deadly.remove(&wording);
+                changed = true;
+            }
+        });
+        if changed {
+            self.save_settings();
+        }
+    }
+
+    fn about_tab(&mut self, ui: &mut egui::Ui) {
+        theme::title(ui, &[overlay::TITLE, &format!("Version {VERSION}")], theme::TEXT);
+        theme::section(ui, |ui| {
+            ui.label("Updates");
+            match &self.update {
+                Update::NotAsked => {}
+                Update::Asking => waiting(ui, "Looking"),
+                Update::Done(Ok(Some(newest))) if is_newer(newest, VERSION) => {
+                    ui.colored_label(theme::GOOD, format!("Version {newest} is out."));
+                }
+                Update::Done(Ok(Some(_))) => {
+                    ui.label("You have the newest version.");
+                }
+                Update::Done(Ok(None)) => {
+                    ui.label("The app cannot look for updates while the project is private. Sign in to GitHub in your browser and compare the version on the download page.");
+                }
+                Update::Done(Err(error)) => {
+                    ui.colored_label(theme::ERROR, format!("{error:#}"));
+                }
+            }
+            ui.horizontal(|ui| {
+                if theme::key(ui, "Look for updates").clicked()
+                    && !matches!(self.update, Update::Asking)
+                {
+                    self.update = Update::Asking;
+                    let _ = self.requests.send(Request::Update);
+                }
+                if theme::key(ui, "Open the download page").clicked() {
+                    overlay::open_url(DOWNLOADS);
+                }
+            });
+            ui.colored_label(
+                theme::MUTED,
+                "To update, quit the app, then start the newly downloaded file. Your settings and history stay.",
+            );
+        });
+        ui.add_space(4.0);
+        theme::section(ui, |ui| {
+            ui.label("Found a problem? Send the log");
+            ui.label("Open the log folder and send the file poe2-lens.log, and poe2-lens.old.log if there is one. Do it soon after the problem, and say about what time it happened.");
+            if theme::key(ui, "Open the log folder").clicked()
+                && let Some(dir) = log::dir()
+            {
+                overlay::open_url(&dir.display().to_string());
+            }
+            ui.colored_label(
+                theme::MUTED,
+                "In it: what the app did and when, errors, items you priced, what it read from the screen, your settings, and your Windows version, processor, graphics card and monitors. Not in it: chat, names of characters and your Windows user name. The app never sends it by itself.",
+            );
+        });
+        ui.add_space(4.0);
+        theme::section(ui, |ui| {
+            ui.label("Credits");
+            ui.colored_label(
+                theme::MUTED,
+                "Prices from poe.ninja and the official trade site. Stash layout from saxe78/poe2pricer, digits from exalteye-poe2/exalt-eye and nokranger/poe-price-check (MIT). Alegreya fonts by Juan Pablo del Peral (Open Font License).",
+            );
+            // Grinding Gear Games asks for this sentence.
+            ui.colored_label(theme::MUTED, NOT_AFFILIATED);
+        });
+    }
+
+    /// `window` is `None` for the dashboard.
+    fn page(&mut self, ui: &mut egui::Ui, tab: Tab, window: Option<Window>) {
+        let dashboard = window.is_none();
+        if let Some(status) = &self.status {
+            ui.colored_label(theme::MUTED, status);
+            ui.add_space(4.0);
+        }
+        let by = std::mem::take(&mut self.scroll[window.map_or(Window::ALL.len(), |w| w as usize)]);
+        let pad = self.settings.pad;
+        let controller = self.controller.filter(|_| pad.hold != 0);
+        let hints = if controller.is_some() { 32.0 } else { 0.0 };
+        let area = egui::ScrollArea::vertical().id_salt(tab as u8).auto_shrink(false);
+        area.max_height(ui.available_height() - hints).show(ui, |ui| {
+            if by != 0.0 {
+                let how = egui::style::ScrollAnimation::none();
+                ui.scroll_with_delta_animation(vec2(0.0, -by), how);
+            }
+            match tab {
+                Tab::Home => self.home_tab(ui),
+                Tab::Price => self.price_tab(ui),
+                Tab::Stash => self.stash_tab(ui),
+                Tab::Session => self.session_tab(ui, if dashboard { usize::MAX } else { 10 }),
+                Tab::League => self.league_tab(ui, dashboard),
+                Tab::Settings => self.settings_tab(ui),
+                Tab::About => self.about_tab(ui),
+            }
+        });
+        let Some(controller) = controller else { return };
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            const UP_DOWN: u16 = 0x1 | 0x2;
+            const B: u16 = 0x2000;
+            let mut hint = |buttons: &[u16], label: &str| {
+                for button in buttons {
+                    theme::button_icon(ui, *button, controller);
+                }
+                ui.colored_label(theme::MUTED, label);
+                ui.add_space(12.0);
+            };
+            if dashboard && self.settings.second_screen {
+                // The game has the focus, so the button must be held.
+                hint(&[pad.hold, UP_DOWN], "Page");
+                hint(&[pad.hold, theme::STICK_MOVES], "Scroll");
+            } else if dashboard {
+                hint(&[UP_DOWN], "Page");
+                hint(&[theme::STICK_MOVES], "Scroll");
+                hint(&[B], "Close");
+            } else {
+                hint(&[pad.hold, theme::STICK_MOVES], "Scroll");
+                hint(&[pad.hold, pad.close], "Close");
+            }
+        });
+    }
+
+    /// One of the windows over the game.
+    fn window(&mut self, ui: &mut egui::Ui, window: Window) {
+        let frame = Frame::new().fill(theme::BACKGROUND).inner_margin(egui::Margin::symmetric(
+            18,
+            if window == Window::Tracker { 9 } else { 12 },
+        ));
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            if window == Window::Tracker {
+                self.tracker(ui);
+            } else {
+                self.strip(ui, window);
+                ui.add_space(8.0);
+                self.page(ui, Tab::of(window), Some(window));
+            }
+            theme::window_frame(ui, ui.clip_rect());
+        });
+    }
+
+    fn dashboard(&mut self, ui: &mut egui::Ui) {
+        const MENU: f32 = 210.0;
+        let frame = Frame::new().fill(theme::BACKGROUND);
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            let window = ui.max_rect();
+            theme::surround(ui, window);
+            self.dashboard_bar(ui, window);
+            let area = window.with_min_y(window.top() + BAR);
+            let (menu, page) = area.split_left_right_at_x(area.left() + MENU);
+            theme::page(ui, page);
+            theme::page_edge(ui, page.left_top(), page.right_top());
+            theme::page_edge(ui, page.left_top(), page.left_bottom());
+            let menu = menu.with_min_x(menu.left() + 18.0).shrink2(vec2(0.0, 18.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(menu), |ui| {
+                self.league_choice(ui);
+                ui.add_space(14.0);
+                for (tab, label) in pages() {
+                    if theme::menu_item(ui, self.tab == tab, label) {
+                        self.tab = tab;
+                    }
+                }
+                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                    if theme::key(ui, "Quit").clicked() {
+                        self.quitting = true;
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    ui.set_max_width(MENU - 34.0);
+                    ui.colored_label(
+                        theme::MUTED,
+                        "Closing this window keeps the app ready for the game. Start the app again to bring it back.",
+                    );
+                });
+            });
+            let mut page = page.shrink2(vec2(28.0, 18.0));
+            // Longer rows are hard to follow across.
+            page.set_width(page.width().min(860.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(page), |ui| {
+                self.page(ui, self.tab, None);
+            });
+            theme::window_frame(ui, window);
+            resize_edges(ui, window);
+        });
+    }
+
+    /// Takes the place of Windows' own title bar.
+    fn dashboard_bar(&mut self, ui: &mut egui::Ui, window: egui::Rect) {
+        let bar = window.with_max_y(window.top() + BAR);
+        let handle = ui.interact(bar, ui.scope_id().with("bar"), egui::Sense::click_and_drag());
+        if handle.drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        if handle.double_clicked() {
+            let full = ui.input(|input| input.viewport().maximized.unwrap_or(false));
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!full));
+        }
+        let inside = bar.shrink2(vec2(26.0, 8.0));
+        let layout = Layout::left_to_right(Align::Center);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(inside).layout(layout), |ui| {
+            let name = theme::heading(overlay::TITLE, 22.0).color(theme::TEXT);
+            ui.add(egui::Label::new(name).selectable(false));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::close(ui)
+                    .on_hover_text("Close; the app stays ready for the game")
+                    .clicked()
+                {
+                    self.hotkeys.show_dashboard(false);
+                }
+                if theme::key(ui, "–").on_hover_text("Minimise").clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+            });
+        });
+    }
+}
+
+/// Lets the dashboard be resized by its right and bottom edges, which have no Windows border.
+fn resize_edges(ui: &egui::Ui, window: egui::Rect) {
+    use egui::{CursorIcon, ResizeDirection};
+    const GRIP: f32 = 8.0;
+    let right = window.with_min_x(window.right() - GRIP);
+    let bottom = window.with_min_y(window.bottom() - GRIP);
+    let corner = egui::Rect::from_min_max(window.max - vec2(20.0, 20.0), window.max);
+    for (name, area, direction, icon) in [
+        ("right", right, ResizeDirection::East, CursorIcon::ResizeHorizontal),
+        ("bottom", bottom, ResizeDirection::South, CursorIcon::ResizeVertical),
+        ("corner", corner, ResizeDirection::SouthEast, CursorIcon::ResizeNwSe),
+    ] {
+        let edge = ui.interact(area, ui.scope_id().with(name), egui::Sense::drag());
+        if edge.on_hover_cursor(icon).drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+        }
+    }
+}
+
+/// The app as each of its windows sees it. All of them run on the same thread.
+#[derive(Clone)]
+struct Shared(Arc<Mutex<App>>);
+
+impl Shared {
+    fn app(&self) -> MutexGuard<'_, App> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn viewport(window: Window) -> egui::ViewportId {
+    egui::ViewportId::from_hash_of(window.title())
+}
+
+/// Windows that are hidden draw themselves once they are shown.
+fn repaint_open(ctx: &egui::Context, app: &App, after: Duration) {
+    for window in Window::ALL.into_iter().filter(|window| app.hotkeys.is_open(*window)) {
+        ctx.request_repaint_after_for(after, viewport(window));
+    }
+}
+
+impl eframe::App for Shared {
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        let mut app = self.app();
+        let mut news = false;
+        while let Ok(event) = app.events.try_recv() {
+            app.handle(event);
+            news = true;
+        }
+        if news {
+            repaint_open(ctx, &app, Duration::ZERO);
+        }
+        if ctx.input(|input| input.viewport().close_requested()) && !app.quitting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            app.hotkeys.show_dashboard(false);
+        }
+    }
+
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.app().store_session();
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        for window in Window::used() {
+            let (width, height) = window.size();
+            let builder = egui::ViewportBuilder::default()
+                .with_title(window.title())
+                .with_inner_size([width, height])
+                .with_decorations(false)
+                .with_resizable(false)
+                .with_taskbar(false)
+                .with_always_on_top()
+                .with_active(false)
+                // The hotkey thread shows it, without taking focus from the game.
+                .with_visible(false);
+            let shared = self.clone();
+            ui.ctx().show_viewport_deferred(viewport(window), builder, move |ui, _| {
+                let mut app = shared.app();
+                app.window(ui, window);
+                after_click(ui, &app);
+            });
+        }
+        let mut app = self.app();
+        if !app.attached {
+            // The windows exist from the second frame on, and so does this one on screen.
+            app.attached = app.hotkeys.attach();
+            if app.attached && app.start_hidden {
+                app.hotkeys.show_dashboard(false);
+            }
+            ui.ctx().request_repaint();
+        }
+        let size = app.settings.size;
+        if ui.ctx().zoom_factor() != size {
+            ui.ctx().set_zoom_factor(size);
+        }
+        app.dashboard(ui);
+        after_click(ui, &app);
+    }
+}
+
+/// A click in one window can change what the others show.
+fn after_click(ui: &egui::Ui, app: &App) {
+    if ui.input(|input| input.pointer.any_released()) {
+        // By then the hotkey thread has opened or closed what was clicked.
+        let after = Duration::from_millis(50);
+        repaint_open(ui.ctx(), app, after);
+        ui.ctx().request_repaint_after_for(after, egui::ViewportId::ROOT);
+    }
+}
+
+/// The controller shortcuts. Returns whether the user changed them.
+fn pad_choice(ui: &mut egui::Ui, pad: &mut Pad, controller: Option<Controller>) -> bool {
+    let before = *pad;
+    let menu = |ui: &mut egui::Ui, id: &str, button: &mut u16| {
+        let used = [before.hold, before.check, before.read, before.close];
+        let look = controller.unwrap_or(Controller::Xbox);
+        ui.horizontal(|ui| {
+            theme::button_icon(ui, *button, look);
+            let name = settings::button_name(*button, controller);
+            // Less at the largest text size, where three of them must fit side by side.
+            let width = ui.available_width().min(140.0);
+            let menu = egui::ComboBox::from_id_salt(("pad", id)).width(width).selected_text(name);
+            let menu = menu.truncate();
+            let menu = menu.show_ui(ui, |ui| {
+                for (other, _) in settings::BUTTONS {
+                    if other == 0 || other == *button || !used.contains(&other) {
+                        ui.horizontal(|ui| {
+                            theme::button_icon(ui, other, look);
+                            let name = settings::button_name(other, controller);
+                            ui.selectable_value(button, other, name);
+                        });
+                    }
+                }
+            });
+            theme::polish(ui, &menu.response);
+        });
+    };
+    ui.label("Controller button to hold for the shortcuts below");
+    menu(ui, "hold", &mut pad.hold);
+    if pad.hold != 0 {
+        ui.columns(3, |columns| {
+            for (ui, (label, button)) in columns.iter_mut().zip([
+                ("Price the item", &mut pad.check),
+                ("Read the screen", &mut pad.read),
+                ("Close windows", &mut pad.close),
+            ]) {
+                ui.label(label);
+                menu(ui, label, button);
+            }
+        });
+        ui.colored_label(
+            theme::MUTED,
+            "Hold it and move the right stick to scroll. In this dashboard, the D-pad changes the page, the right stick scrolls and B or Circle closes. The game notices these buttons too, so pick ones that do no harm there.",
+        );
+    }
+    *pad != before
+}
+
+/// Two menus, for the modifier keys and the key. A choice that `other` already has is ignored.
+fn hotkey_choice(
+    ui: &mut egui::Ui,
+    id: &str,
+    hotkey: &mut Hotkey,
+    other: Hotkey,
+    allowed: impl Fn(u32) -> bool,
+) {
+    let mut choice = *hotkey;
+    ui.horizontal(|ui| {
+        let name = |modifiers: u32| {
+            let found = settings::MODIFIERS.iter().find(|(m, _)| *m == modifiers);
+            found.map_or("", |m| m.1).trim_end_matches('+')
+        };
+        let shown = |modifiers| if modifiers == 0 { "No modifier" } else { name(modifiers) };
+        let menu = egui::ComboBox::from_id_salt((id, "modifiers"))
+            .selected_text(shown(choice.modifiers))
+            .show_ui(ui, |ui| {
+                for (modifiers, _) in settings::MODIFIERS.into_iter().filter(|m| allowed(m.0)) {
+                    ui.selectable_value(&mut choice.modifiers, modifiers, shown(modifiers));
+                }
+            });
+        theme::polish(ui, &menu.response);
+        if !settings::keys(choice.modifiers).any(|key| key == choice.key) {
+            // Going to no modifier needs a function key.
+            choice.key = settings::keys(choice.modifiers)
+                .find(|&key| Hotkey { key, ..choice } != other)
+                .unwrap_or(choice.key);
+        }
+        let menu = egui::ComboBox::from_id_salt((id, "key"))
+            .selected_text(settings::key_name(choice.key))
+            .show_ui(ui, |ui| {
+                for key in settings::keys(choice.modifiers) {
+                    ui.selectable_value(&mut choice.key, key, settings::key_name(key));
+                }
+            });
+        theme::polish(ui, &menu.response);
+    });
+    if choice != other {
+        *hotkey = choice;
+    }
+}
+
+/// The item as the game shows it. Clicking a mod adds it to the search or takes it out.
+fn item_details(
+    ui: &mut egui::Ui,
+    item: &mut Item,
+    tolerance: &mut f64,
+    deadly: &mut BTreeSet<String>,
+) {
+    let waystone = item.base.starts_with("Waystone");
+    ui.vertical_centered(|ui| {
+        let danger = item.mods.iter().filter(|m| deadly.contains(&item::wording(&m.text))).count();
+        if waystone && danger > 0 {
+            let plural = if danger == 1 { "" } else { "s" };
+            ui.label(theme::bold(format!("{danger} deadly mod{plural}"), 18.0).color(theme::ERROR));
+        }
+        let facts = [
+            ("Rarity", Some(item.rarity.clone())),
+            ("Item level", item.item_level.map(|level| level.to_string())),
+            ("Level", item.gem_level.map(|level| level.to_string())),
+            ("Stack size", item.stack.map(|stack| stack.to_string())),
+        ];
+        let facts: Vec<_> = facts
+            .into_iter()
+            .filter_map(|(label, value)| Some(format!("{label} {}", value?)))
+            .collect();
+        ui.colored_label(theme::MUTED, facts.join("    "));
+        for total in &mut item.totals {
+            let text = format!("{}: {:.0}", total.label, total.value);
+            let response = ui.add(egui::Button::selectable(total.selected, text));
+            if total.selected {
+                theme::polish(ui, &response);
+            }
+            if response.clicked() {
+                total.selected = !total.selected;
+            }
+        }
+        if !item.mods.is_empty() {
+            theme::divider(ui);
+        }
+        for m in &mut item.mods {
+            let searchable = !m.ids.is_empty();
+            let wording = item::wording(&m.text);
+            let marked = waystone && deadly.contains(&wording);
+            let color = match searchable {
+                _ if marked => theme::ERROR,
+                true => theme::MOD,
+                false => theme::MUTED,
+            };
+            let text = RichText::new(&m.text).color(color);
+            let button = egui::Button::selectable(m.selected, text).wrap();
+            let response = ui
+                .scope(|ui| {
+                    // Leaves room for the tier on the left, and the same on the right.
+                    ui.set_max_width(ui.available_width() - 56.0);
+                    ui.spacing_mut().button_padding = vec2(6.0, 1.0);
+                    ui.add_enabled(searchable, button)
+                })
+                .inner
+                .on_disabled_hover_text("The trade site cannot search for this");
+            if m.selected {
+                theme::polish(ui, &response);
+            }
+            if response.clicked() {
+                m.selected = !m.selected;
+            }
+            if waystone {
+                let center = egui::pos2(ui.max_rect().right() - 12.0, response.rect.center().y);
+                let place = egui::Rect::from_center_size(center, vec2(24.0, 24.0));
+                let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(place));
+                if theme::gem_toggle(ui, marked, "") {
+                    if marked {
+                        deadly.remove(&wording);
+                    } else {
+                        deadly.insert(wording);
+                    }
+                }
+            }
+            if let Some(tier) = &m.tier {
+                let color = if tier.starts_with('P') { theme::PREFIX } else { theme::SUFFIX };
+                tier_label(ui, response.rect.center().y, tier, color);
+            }
+        }
+    });
+    if waystone && !item.mods.is_empty() {
+        ui.colored_label(theme::MUTED, "Click a gem to mark that mod as deadly for you.");
+    }
+    if !item.totals.is_empty() || item.mods.iter().any(|m| m.value.is_some()) {
+        theme::divider(ui);
+        ui.horizontal(|ui| {
+            for (share, label) in ROLLS {
+                if theme::gem_toggle(ui, *tolerance == share, label) {
+                    *tolerance = share;
+                }
+            }
+        });
+    }
+    if item.category.is_some()
+        && item.rarity != "Unique"
+        && theme::gem_toggle(ui, item.exact_base, &format!("Only {}", item.base))
+    {
+        item.exact_base = !item.exact_base;
+    }
+}
+
+fn tier_label(ui: &egui::Ui, y: f32, tier: &str, color: Color32) {
+    let at = egui::pos2(ui.max_rect().left(), y);
+    let font = egui::FontId::proportional(13.0);
+    ui.painter().text(at, egui::Align2::LEFT_CENTER, tier, font, color);
+}
+
+/// Without the name of the character.
+fn settings_text(settings: &Settings) -> String {
+    let mut text = serde_json::to_value(settings).unwrap_or_default();
+    text["character"] = (!settings.character.is_empty()).into();
+    text.to_string()
+}
+
+fn log_start(cc: &eframe::CreationContext<'_>, settings: &Settings) {
+    use eframe::glow::{self, HasContext};
+    if let Some(gl) = &cc.gl {
+        // SAFETY: the context is current while the app is created.
+        let [maker, card, version] = [glow::VENDOR, glow::RENDERER, glow::VERSION]
+            .map(|what| unsafe { gl.get_parameter_string(what) });
+        log!("graphics: {maker}, {card}, OpenGL {version}");
+    }
+    log!("settings: {}", settings_text(settings));
+}
+
+fn log_event(event: &Event) {
+    use overlay::Event as Overlay;
+    let failed = |error: &anyhow::Error| format!("failed: {error:#}");
+    log!(
+        "{}",
+        match event {
+            Event::Loaded(Ok((leagues, _))) => format!("trade data loaded, leagues {leagues:?}"),
+            Event::Loaded(Err(e)) => format!("trade data {}", failed(e)),
+            Event::Found(number, Ok(Answer::Exchange(quote))) =>
+                format!("search {number}: exchange {quote:?}"),
+            Event::Found(number, Ok(Answer::Listings(found))) => {
+                let prices: Vec<_> = found.listings.iter().map(|l| l.price.as_str()).collect();
+                format!("search {number}: {} listings, {prices:?}", found.total)
+            }
+            Event::Found(number, Err(e)) => format!("search {number} {}", failed(e)),
+            Event::Read(r) => format!(
+                "read: gold {:?}, XP {:?}, stash {:?}, ritual {:?}, error {:?}",
+                r.gold,
+                r.xp,
+                r.stash,
+                r.ritual,
+                r.error.as_ref().map(|e| format!("{e:#}"))
+            ),
+            Event::Castles(_, Ok(castles)) =>
+                format!("castles: {:?}", castles.as_ref().map(Vec::len)),
+            Event::Castles(_, Err(e)) => format!("castles {}", failed(e)),
+            Event::Update(Ok(newest)) => format!("newest version: {newest:?}"),
+            Event::Update(Err(e)) => format!("looking for an update {}", failed(e)),
+            Event::Overlay(event) => match event {
+                Overlay::Game(log) =>
+                    format!("game found, its log {} exists: {}", log.display(), log.exists()),
+                Overlay::Closed => "game closed".to_owned(),
+                Overlay::Idle => "idle".to_owned(),
+                // Anything else on the clipboard is private.
+                Overlay::Copied(Some(text)) if text.contains("Rarity: ") =>
+                    format!("copied:\n{text}"),
+                Overlay::Copied(text) => format!(
+                    "copied no item, but {} characters",
+                    text.as_ref().map_or(0, |text| text.chars().count())
+                ),
+                Overlay::Pictured(Ok(picture)) =>
+                    format!("picture of {}x{}", picture.width, picture.height),
+                Overlay::Pictured(Err(e)) => format!("picture {}", failed(e)),
+                Overlay::Controller(controller) => format!("controller: {controller:?}"),
+                Overlay::Taken(hotkey) => format!("another app has {}", hotkey.label()),
+                // Too many to be of use.
+                Overlay::Scroll { .. } | Overlay::Page { .. } => return,
+            },
+        }
+    );
+}
+
+/// Compares by number: 0.10.0 is newer than 0.9.0.
+fn is_newer(version: &str, than: &str) -> bool {
+    let numbers = |version: &str| -> Vec<u32> {
+        version.split('.').map(|part| part.parse().unwrap_or(0)).collect()
+    };
+    numbers(version) > numbers(than)
+}
+
+/// Waits for the next request that is still of use. `None` once the app is gone.
+fn next_request(waiting: &mut VecDeque<Request>, requests: &Receiver<Request>) -> Option<Request> {
+    let search = |request: &Request| matches!(request, Request::Search { .. });
+    loop {
+        let request = waiting.pop_front().or_else(|| requests.recv().ok())?;
+        waiting.extend(requests.try_iter());
+        // The answer to an older search would be dropped, and each one counts towards the site's limit.
+        if !search(&request) || !waiting.iter().any(search) {
+            return Some(request);
+        }
+    }
+}
+
+/// Prefers the exchange price: listed currency prices are often bait.
+fn answer(
+    client: &mut trade::Client,
+    league: &str,
+    query: &serde_json::Value,
+    unique: bool,
+    exchange: Option<String>,
+) -> anyhow::Result<Answer> {
+    if let Some(name) = exchange {
+        // Without poe.ninja, listings are still better than nothing.
+        if let Ok(prices) = client.exchange_prices(league)
+            && let Some(price) = prices.get(&name)
+        {
+            return Ok(Answer::Exchange(*price));
+        }
+    }
+    client.search(league, query, unique).map(Answer::Listings)
+}
+
+/// Reads and prices everything recognised in one picture. Takes about a third of a second.
+fn read_picture(
+    client: &mut trade::Client,
+    league: String,
+    taken: Instant,
+    picture: &Picture,
+) -> Reading {
+    let (words, mut error) = match picture.words() {
+        Ok(words) => (words, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    let ritual_open = scan::ritual_title(&words).is_some();
+    log!("text recognition: {} words, ritual window: {ritual_open}", words.len());
+    let (gold, xp) = (scan::gold(picture, &words), scan::xp(picture));
+    let mut stash = None;
+    let mut ritual = None;
+    // Without prices, saving a tab would record it as worthless.
+    let mut read_items = || -> anyhow::Result<()> {
+        if stash::ON {
+            // Only a cross-check for stash tabs, so they can be read without.
+            let icons = client.icons();
+            let icons = icons.as_ref().map_or(&[][..], |i| i);
+            if let Some((name, counts)) = scan::stash(picture, icons) {
+                stash = Some((name, priced(client, &league, counts)?));
+                return Ok(());
+            }
+        }
+        if ritual_open {
+            let items = scan::ritual(picture, &words, client.icons()?).unwrap_or_default();
+            let items: Vec<_> = items
+                .into_iter()
+                // Tiers of one currency look the same here, so this names the lowest.
+                .map(|(found, count)| match found {
+                    scan::Match::Sure(icon, _) => (icon.names[0].clone(), count),
+                    scan::Match::Either(a, b) => {
+                        (format!("{} or {}", a.names[0], b.names[0]), count)
+                    }
+                })
+                .collect();
+            ritual = Some(priced(client, &league, items)?);
+        }
+        Ok(())
+    };
+    if let Err(e) = read_items() {
+        error = Some(e);
+    }
+    Reading { league, taken, gold, xp, stash, ritual, error }
+}
+
+fn priced(
+    client: &mut trade::Client,
+    league: &str,
+    counts: impl IntoIterator<Item = (String, u32)>,
+) -> anyhow::Result<Vec<Stack>> {
+    let prices = client.exchange_prices(league)?;
+    let stack = |(name, count)| {
+        let quote = prices.get(&name);
+        Stack { price: quote.map(|q| q.price), trend: quote.and_then(|q| q.trend), name, count }
+    };
+    Ok(counts.into_iter().map(stack).collect())
+}
+
+fn ritual_items(ui: &mut egui::Ui, items: &[Stack], check: &str) {
+    theme::title(ui, &["Ritual"], theme::TEXT);
+    theme::section(ui, |ui| {
+        if items.is_empty() {
+            ui.label("No stackable items recognised.");
+        } else {
+            stack_rows(ui, items);
+        }
+    });
+    ui.colored_label(
+        theme::MUTED,
+        format!("Shows items that stack. Greater and Perfect currency looks like the basic one. Hover equipment, and anything shown with two names, and press {check}."),
+    );
+}
+
+/// Totals of the last days, and a bar for each day's time in maps.
+fn recent_days(ui: &mut egui::Ui, sessions: &[&Summary]) {
+    let (now, offset) = local_time();
+    let days = session::by_day(sessions.iter().copied(), now, offset);
+    let maps: usize = days.iter().map(|day| day.maps).sum();
+    let seconds: u64 = days.iter().map(|day| day.map_seconds).sum();
+    let profits: Vec<f64> = days.iter().filter_map(|day| day.profit).collect();
+    let average = seconds.checked_div(maps as u64).map(|s| clock(Duration::from_secs(s)));
+    let profit = (!profits.is_empty()).then(|| divine_change(profits.iter().sum()));
+    ui.label(format!("Last {} days", session::DAYS));
+    let totals = [
+        (Some(hours(seconds)), "Time in maps"),
+        (Some(maps.to_string()), "Maps"),
+        (average, "Average per map"),
+        (profit, "Profit"),
+    ];
+    let totals = with_profit(&totals);
+    ui.columns(totals.len(), |columns| {
+        for (ui, (value, label)) in columns.iter_mut().zip(totals) {
+            ui.vertical_centered(|ui| {
+                theme::figure(ui, value.as_deref().unwrap_or("-"));
+                ui.colored_label(theme::MUTED, *label);
+            });
+        }
+    });
+    ui.add_space(6.0);
+    ui.label("Time in maps per day");
+    let today = session::day(now, offset);
+    let bars: Vec<_> = days
+        .iter()
+        .zip(today + 1 - session::DAYS as i64..)
+        .map(|(day, date)| {
+            // Day 0 was a Thursday.
+            const NAMES: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+            let name = if date == today { "Today" } else { NAMES[date.rem_euclid(7) as usize] };
+            let plural = if day.maps == 1 { "" } else { "s" };
+            let mut details = format!("{} in {} map{plural}", hours(day.map_seconds), day.maps);
+            if stash::ON
+                && let Some(profit) = day.profit
+            {
+                details += &format!("\n{} profit", divine_change(profit));
+            }
+            theme::Bar {
+                name,
+                value: day.map_seconds as f32,
+                label: hours(day.map_seconds),
+                details,
+            }
+        })
+        .collect();
+    theme::bars(ui, &bars);
+}
+
+/// One row per stack, most valuable first.
+fn stack_rows<'a>(ui: &mut egui::Ui, stacks: impl IntoIterator<Item = &'a Stack>) {
+    let mut stacks: Vec<_> = stacks.into_iter().collect();
+    stacks.sort_by(|a, b| b.value().divine.total_cmp(&a.value().divine));
+    theme::row_header(ui, &[(0.0, "Item"), (0.48, "Count"), (0.62, "Value"), (0.83, "7 d")]);
+    for stack in stacks {
+        let value = match stack.price {
+            Some(_) => theme::bold(short_price(stack.value()), 15.0),
+            None => RichText::new("No price").color(theme::MUTED),
+        };
+        let count = thousands(stack.count.into());
+        let trend = stack.trend.map_or("-".into(), |trend| {
+            RichText::new(format!("{trend:+.0}%")).color(trend_color(trend))
+        });
+        let row = theme::row(
+            ui,
+            &[
+                (0.0, stack.name.as_str().into()),
+                (0.48, count.into()),
+                (0.62, value),
+                (0.83, trend),
+            ],
+        );
+        let click = ui.interact(row, ui.scope_id().with(&stack.name), egui::Sense::click());
+        if click.on_hover_text("Open on the wiki").clicked() {
+            overlay::open_url(&trade::wiki_url(&stack.name));
+        }
+    }
+}
+
+fn gains(ui: &mut egui::Ui, session: &Session, maps: usize, read: &str) {
+    let profit = session.profit();
+    if session.xp.is_none() && session.gold.is_none() && profit.is_none() {
+        ui.label(if stash::ON {
+            format!("Press {read} now and again later to measure XP, gold and profit. Open your inventory for gold, and your stash tabs for profit.")
+        } else {
+            format!("Press {read} now and again later to measure XP and gold. Open your inventory for gold.")
+        });
+        return;
+    }
+    theme::row_header(ui, &[(0.0, ""), (0.16, "Gained"), (0.44, "Per hour"), (0.74, "Per map")]);
+    let row =
+        |ui: &mut egui::Ui, label: &str, total: f64, rate: Option<f64>, text: fn(f64) -> String| {
+            let rate = rate.map_or("Read later".into(), |rate| theme::bold(text(rate), 15.0));
+            let per_map = if maps > 0 { text(total / maps as f64) } else { "-".to_owned() };
+            theme::row(
+                ui,
+                &[
+                    (0.0, label.into()),
+                    (0.16, text(total).into()),
+                    (0.44, rate),
+                    (0.74, per_map.into()),
+                ],
+            );
+        };
+    let mut gain = |label, gain: Option<Gain>, text| {
+        if let Some(gain) = gain {
+            row(ui, label, gain.total(), gain.per_hour(), text);
+        }
+    };
+    gain("XP", session.xp, xp_change);
+    gain("Gold", session.gold, signed);
+    if let Some(profit) = profit {
+        let time = session.started.elapsed();
+        let rate = (time >= session::MIN_GAP).then(|| profit / time.as_secs_f64() * 3600.0);
+        row(ui, "Stash", profit, rate, divine_change);
+    }
+}
+
+/// Weakest first.
+fn castle_rows(ui: &mut egui::Ui, mut castles: Vec<&Castle>) {
+    castles.sort_by(|a, b| a.relative_strength.total_cmp(&b.relative_strength));
+    theme::row_header(
+        ui,
+        &[(0.0, "Held by"), (0.38, "Faction"), (0.6, "Strength"), (0.78, "Since")],
+    );
+    for castle in castles {
+        let since = castle.captured.as_deref().and_then(|time| time.get(..10));
+        theme::row(
+            ui,
+            &[
+                (0.0, castle.account.as_deref().unwrap_or("-").into()),
+                (0.38, castle.faction().into()),
+                (0.6, format!("{:.0}%", castle.relative_strength * 100.0).into()),
+                (0.78, since.unwrap_or("-").into()),
+            ],
+        );
+    }
+}
+
+/// How much of full XP an area gives, as text, and its colour.
+fn xp_share(level: u32, area: u32) -> (String, Color32) {
+    let (low, high) = session::xp_share(level, area);
+    let (low, high) = ((low * 100.0).round(), (high * 100.0).round());
+    let share = if low == high { format!("{low}%") } else { format!("{low}% to {high}%") };
+    (share, if low >= 100.0 { theme::GOOD } else { theme::TEXT })
+}
+
+/// Returns whether the user changed their character or level.
+fn xp_penalty(ui: &mut egui::Ui, session: &Session, settings: &mut Settings) -> bool {
+    let before = (settings.character.clone(), settings.level);
+    ui.horizontal(|ui| {
+        if !session.levels.is_empty() {
+            let shown = match settings.character.as_str() {
+                "" => "Pick your character",
+                name => name,
+            };
+            let menu =
+                egui::ComboBox::from_id_salt("character").selected_text(shown).show_ui(ui, |ui| {
+                    for (name, level) in &session.levels {
+                        if ui.selectable_label(settings.character == *name, name).clicked() {
+                            (settings.character, settings.level) = (name.clone(), *level);
+                        }
+                    }
+                });
+            theme::polish(ui, &menu.response);
+        }
+        let shown = match settings.level {
+            0 => "Pick your level".to_owned(),
+            level => format!("Level {level}"),
+        };
+        let menu = egui::ComboBox::from_id_salt("level").selected_text(shown).show_ui(ui, |ui| {
+            for level in (1..=100).rev() {
+                ui.selectable_value(&mut settings.level, level, format!("Level {level}"));
+            }
+        });
+        theme::polish(ui, &menu.response);
+    });
+    match (settings.level, session.latest(overlay::ticks())) {
+        (0, _) => {
+            ui.label("Pick your level to see how much XP the area's monsters give you.");
+        }
+        (_, None) => {
+            ui.label("Enter a map to see how much XP its monsters give you.");
+        }
+        (level, Some((area, ..))) => {
+            let (share, color) = xp_share(level, area.level);
+            let range = share.contains(" to ");
+            ui.horizontal(|ui| {
+                ui.label(theme::bold(share, 18.0).color(color));
+                ui.label(format!("of full XP in {} (level {})", area.name, area.level));
+            });
+            if range {
+                ui.colored_label(
+                    theme::MUTED,
+                    "A range, because it is not known whether the first game's extra XP cuts above area level 70 and from character level 95 apply here.",
+                );
+            }
+        }
+    }
+    before != (settings.character.clone(), settings.level)
+}
+
+/// Fits in a table column.
+fn short_price(price: ExchangePrice) -> String {
+    price_text(price).replace("divine", "div").replace("exalted", "ex")
+}
+
+fn trend_color(trend: f64) -> Color32 {
+    match trend {
+        1.0.. => theme::GOOD,
+        ..=-1.0 => theme::ERROR,
+        _ => theme::MUTED,
+    }
+}
+
+/// Levels as a share of the XP bar.
+fn xp_change(levels: f64) -> String {
+    format!("{:+.1}%", levels * 100.0)
+}
+
+fn divine_change(divine: f64) -> String {
+    format!("{divine:+.2} div")
+}
+
+fn signed(number: f64) -> String {
+    format!("{}{}", if number < 0.0 { "-" } else { "+" }, thousands(number.abs()))
+}
+
+fn price_text(price: ExchangePrice) -> String {
+    let ExchangePrice { divine, exalted } = price;
+    if divine >= 1.0 {
+        format!("{divine:.2} divine")
+    } else if exalted >= 100.0 {
+        format!("{exalted:.0} exalted")
+    } else if exalted >= 0.01 {
+        format!("{exalted:.2} exalted")
+    } else {
+        "Under 0.01 exalted".to_owned()
+    }
+}
+
+/// 1234567.0 becomes "1,234,567".
+fn thousands(number: f64) -> String {
+    let digits = format!("{number:.0}");
+    let mut text = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
+}
+
+fn age(seconds: u64) -> String {
+    match seconds {
+        0..60 => "Now".to_owned(),
+        60..3600 => format!("{} min", seconds / 60),
+        3600..86_400 => format!("{} h", seconds / 3600),
+        _ => format!("{} d", seconds / 86_400),
+    }
+}
+
+fn clock(time: Duration) -> String {
+    let seconds = time.as_secs();
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
+/// Unix time, and how many seconds local time is ahead.
+fn local_time() -> (u64, i64) {
+    let now = stash::unix_time();
+    (now, overlay::local_offset(now))
+}
+
+/// As numbered by `session::day`.
+fn today() -> i64 {
+    let (now, offset) = local_time();
+    session::day(now, offset)
+}
+
+fn days_ago(days: i64) -> String {
+    match days {
+        0 => "Today".to_owned(),
+        1 => "Yesterday".to_owned(),
+        _ => format!("{days} days ago"),
+    }
+}
+
+fn hours(seconds: u64) -> String {
+    if seconds < 60 * 60 {
+        format!("{} min", seconds.div_ceil(60))
+    } else {
+        format!("{:.1} h", seconds as f64 / 3600.0)
+    }
+}
+
+fn waiting(ui: &mut egui::Ui, text: &str) {
+    // No spinner: an animation would keep the GPU busy while the game needs it.
+    ui.colored_label(theme::MUTED, format!("{text}..."));
+}
+
+fn window_handle(cc: &eframe::CreationContext<'_>) -> anyhow::Result<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match cc.window_handle()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Ok(handle.hwnd.get()),
+        _ => anyhow::bail!("not a Win32 window"),
+    }
+}
+
+/// Where the app keeps its files, created if missing.
+fn data_dir() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("APPDATA")?).join("poe2-lens");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+/// The default if there is no such file yet.
+fn load_json<T: serde::de::DeserializeOwned + Default>(name: &str) -> T {
+    let Some(file) = data_dir().map(|dir| dir.join(name)) else { return T::default() };
+    let Ok(text) = std::fs::read(&file) else { return T::default() };
+    serde_json::from_slice(&text).unwrap_or_else(|_| {
+        // Keeps an unreadable file from being overwritten by the next save.
+        let _ = std::fs::rename(&file, file.with_extension("broken.json"));
+        T::default()
+    })
+}
+
+fn save_json(name: &str, value: &impl serde::Serialize) -> anyhow::Result<()> {
+    let file = data_dir().context("Windows gave no folder for app data")?.join(name);
+    // A crash while writing must not cost the old data.
+    let new = file.with_extension("new");
+    std::fs::write(&new, serde_json::to_vec(value)?)?;
+    std::fs::rename(new, file)?;
+    Ok(())
+}
+
+fn config(settings: &Settings) -> overlay::Config {
+    overlay::Config {
+        check: settings.check,
+        read: settings.read,
+        pad: settings.pad,
+        side: settings.side,
+        size: settings.size,
+        opacity: settings.opacity,
+        tracker: settings.tracker,
+        dashboard: settings.dashboard,
+        second_screen: settings.second_screen,
+        places: settings.places,
+    }
+}
+
+fn league_file() -> Option<PathBuf> {
+    Some(data_dir()?.join("league.txt"))
+}
+
+/// Failing to save only means picking the league again next time.
+fn save_league(league: &str) {
+    if let Some(file) = league_file() {
+        let _ = std::fs::write(file, league);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compares_versions_by_number() {
+        assert!(is_newer("0.10.0", "0.9.9") && is_newer("1.0.0", "0.10.0"));
+        assert!(!is_newer("0.5.0", "0.5.0") && !is_newer("0.4.9", "0.5.0"));
+    }
+
+    #[test]
+    fn runs_only_the_newest_search() {
+        let (sender, requests) = channel();
+        let search = |number| Request::Search {
+            number,
+            league: String::new(),
+            query: serde_json::Value::Null,
+            unique: false,
+            exchange: None,
+        };
+        for request in [search(1), Request::Load, search(2), search(3)] {
+            sender.send(request).unwrap();
+        }
+        drop(sender);
+        let mut waiting = VecDeque::new();
+        let mut next = || next_request(&mut waiting, &requests);
+        assert!(matches!(next(), Some(Request::Load)));
+        assert!(matches!(next(), Some(Request::Search { number: 3, .. })));
+        assert!(next().is_none());
+    }
+}

@@ -1,0 +1,707 @@
+//! The trade site's API: building searches, running them, and staying inside its limits.
+use crate::{
+    castles::{self, Castle},
+    item::{Db, Item},
+    scan::Icon,
+};
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+    time::{Duration, Instant},
+};
+
+const API: &str = "https://www.pathofexile.com/api/trade2";
+const SITE: &str = "https://www.pathofexile.com/trade2/search/poe2";
+const IMAGES: &str = "https://web.poecdn.com";
+const CASTLES: &str = "https://web.poecdn.com/api/endgame-castles";
+const WIKI: &str = "https://www.poe2wiki.net/wiki/Special:Search";
+const RELEASES: &str = "https://api.github.com/repos/NahilSenapi/poe2-lens/releases/latest";
+const NINJA: &str = "https://poe.ninja/poe2/api/economy/exchange/current/overview";
+/// poe.ninja refreshes PoE 2 prices about once an hour.
+const PRICE_LIFETIME: Duration = Duration::from_secs(60 * 60);
+const DATA_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+const EXCHANGE_CATEGORIES: [&str; 15] = [
+    "Currency",
+    "Fragments",
+    "Abyss",
+    "UncutGems",
+    "LineageSupportGems",
+    "Essences",
+    "SoulCores",
+    "Idols",
+    "Runes",
+    "Ritual",
+    "Expedition",
+    "Delirium",
+    "Breach",
+    "Verisium",
+    "Forgemarks",
+];
+/// Item pictures downloaded at the same time.
+const DOWNLOADS: usize = 4;
+/// The site locks out for up to 30 minutes. A nonsense answer must not block, or overflow the clock.
+const MAX_WAIT: u64 = 60 * 60;
+/// Most listings one fetch may ask for.
+const PAGE: usize = 10;
+const MAX_PAGES: usize = 3;
+/// Highest query cost accepted without a login. Costs below were measured, they are not documented.
+pub const MAX_COST: usize = 50;
+
+pub struct Listing {
+    pub price: String,
+    pub item_level: u64,
+    pub listed: String,
+}
+
+pub struct Results {
+    pub total: u64,
+    pub listings: Vec<Listing>,
+}
+
+/// What the in-game currency exchange pays for one item.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExchangePrice {
+    pub divine: f64,
+    pub exalted: f64,
+}
+
+impl std::ops::Mul<f64> for ExchangePrice {
+    type Output = Self;
+
+    fn mul(self, count: f64) -> Self {
+        Self { divine: self.divine * count, exalted: self.exalted * count }
+    }
+}
+
+impl std::iter::Sum for ExchangePrice {
+    fn sum<I: Iterator<Item = Self>>(prices: I) -> Self {
+        prices.fold(Self::default(), |a, b| Self {
+            divine: a.divine + b.divine,
+            exalted: a.exalted + b.exalted,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Quote {
+    pub price: ExchangePrice,
+    /// Change against the divine orb over the last 7 days, in percent.
+    pub trend: Option<f64>,
+}
+
+pub enum Answer {
+    Listings(Results),
+    Exchange(Quote),
+}
+
+struct Prices {
+    league: String,
+    loaded: Instant,
+    by_name: HashMap<String, Quote>,
+}
+
+pub struct Client {
+    agent: ureq::Agent,
+    prices: Option<Prices>,
+    icons: Vec<Icon>,
+    /// Searching or fetching before this gets the user's IP locked out, for up to 30 minutes.
+    blocked_until: Option<Instant>,
+}
+
+impl Client {
+    pub fn new() -> Self {
+        let config = ureq::Agent::config_builder()
+            .user_agent(concat!(
+                "poe2-lens/",
+                env!("CARGO_PKG_VERSION"),
+                " (+",
+                env!("CARGO_PKG_REPOSITORY"),
+                ")"
+            ))
+            .timeout_global(Some(Duration::from_secs(15)))
+            .http_status_as_error(false)
+            // Also refuses a redirect to an unprotected address.
+            .https_only(true)
+            .build();
+        Self { agent: config.into(), prices: None, icons: Vec::new(), blocked_until: None }
+    }
+
+    /// Loads the league names and everything the item parser needs.
+    pub fn load(&mut self) -> Result<(Vec<String>, Db)> {
+        let mut get = |what: &str| self.data(what);
+        let leagues: Vec<String> = get("leagues")?["result"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|league| league["realm"] == "poe2")
+            .filter_map(|league| league["id"].as_str().map(str::to_owned))
+            .collect();
+        if leagues.is_empty() {
+            bail!("The trade site listed no leagues");
+        }
+        Ok((leagues, Db::new(&get("stats")?, &get("items")?)))
+    }
+
+    /// The site counts these downloads too, so keep them for a day.
+    fn data(&mut self, what: &str) -> Result<Value> {
+        let file = crate::data_dir().map(|dir| dir.join(format!("{what}.json")));
+        let saved = || serde_json::from_slice(&std::fs::read(file.as_ref()?).ok()?).ok();
+        let fresh = file
+            .as_ref()
+            .and_then(|f| f.metadata().ok()?.modified().ok()?.elapsed().ok())
+            .is_some_and(|age| age < DATA_LIFETIME);
+        if let Some(data) = saved().filter(|_| fresh) {
+            return Ok(data);
+        }
+        let response = self.agent.get(format!("{API}/data/{what}")).call();
+        match self.read(response) {
+            Ok(data) => {
+                if let Some(file) = &file {
+                    // Failing to save only means downloading again next time.
+                    let _ = std::fs::write(file, data.to_string());
+                }
+                Ok(data)
+            }
+            // Old data still knows nearly every item.
+            Err(error) => {
+                crate::log!(
+                    "trade data \"{what}\" failed, using the old file if there is one: {error:#}"
+                );
+                saved().ok_or(error)
+            }
+        }
+    }
+
+    pub fn search(&mut self, league: &str, query: &Value, unique: bool) -> Result<Results> {
+        self.check_limit()?;
+        let url = format!("{API}/search/poe2/{}", encode(league));
+        let response = self.agent.post(url).send_json(query);
+        let found = self.read(response)?;
+        let total = found["total"].as_u64().unwrap_or(0);
+        let ids: Vec<&str> =
+            found["result"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let id = found["id"].as_str().context("The trade site sent no search id")?;
+        let mut shown = Vec::new();
+        // Later pages matter only when uniques crowd out the first one.
+        for page in ids.chunks(PAGE).take(MAX_PAGES) {
+            self.check_limit()?;
+            let url = format!("{API}/fetch/{}?query={id}&realm=poe2", page.join(","));
+            let response = self.agent.get(url).call();
+            shown.append(&mut listings(&self.read(response)?, unique));
+            if shown.len() >= PAGE / 2 {
+                break;
+            }
+        }
+        Ok(Results { total, listings: shown })
+    }
+
+    /// Currency exchange prices by item name.
+    pub fn exchange_prices(&mut self, league: &str) -> Result<&HashMap<String, Quote>> {
+        let fresh = self
+            .prices
+            .as_ref()
+            .is_some_and(|p| p.league == league && p.loaded.elapsed() < PRICE_LIFETIME);
+        if !fresh {
+            let mut by_name = HashMap::new();
+            let mut growth = HashMap::from([("divine".to_owned(), 1.0)]);
+            for category in EXCHANGE_CATEGORIES {
+                let url = format!("{NINJA}?league={}&type={category}", encode(league));
+                let mut response =
+                    self.agent.get(url).call().context("Cannot reach poe.ninja for prices")?;
+                if response.status() != 200 {
+                    bail!("poe.ninja error {}", response.status().as_u16());
+                }
+                read_prices(&response.body_mut().read_json()?, &mut by_name, &mut growth);
+            }
+            crate::log!("poe.ninja: {} prices for {league}", by_name.len());
+            self.prices =
+                Some(Prices { league: league.to_owned(), loaded: Instant::now(), by_name });
+        }
+        Ok(&self.prices.as_ref().expect("loaded above").by_name)
+    }
+
+    /// The version of the newest release. `None` if GitHub shows none, as for a private project.
+    pub fn newest_version(&self) -> Result<Option<String>> {
+        let mut response = self.agent.get(RELEASES).call().context("Cannot reach GitHub")?;
+        match response.status().as_u16() {
+            200 => {
+                let release: Value = response.body_mut().read_json()?;
+                let version = release["tag_name"].as_str().context("Unreadable answer")?;
+                Ok(Some(version.trim_start_matches('v').to_owned()))
+            }
+            404 => Ok(None),
+            status => bail!("GitHub error {status}"),
+        }
+    }
+
+    /// `None` if the league has no castles.
+    pub fn castles(&self, league: &str) -> Result<Option<Vec<Castle>>> {
+        let url = format!("{CASTLES}/{}", encode(league));
+        let mut response =
+            self.agent.get(url).call().context("Cannot reach the game's website for castles")?;
+        match response.status().as_u16() {
+            200 => {
+                let answer = response.body_mut().read_json()?;
+                castles::parse(&answer).context("Unreadable castle data").map(Some)
+            }
+            404 => Ok(None),
+            status => bail!("Castle data error {status}"),
+        }
+    }
+
+    /// Pictures of everything that stacks, except gems, which look alike at every level.
+    /// Downloaded once, the first time a stash tab or ritual window is read.
+    pub fn icons(&mut self) -> Result<&[Icon]> {
+        if self.icons.is_empty() {
+            let dir = crate::data_dir().context("Windows gave no folder for app data")?;
+            let dir = dir.join("icons");
+            std::fs::create_dir_all(&dir)?;
+            let items = self.data("static")?;
+            let mut names: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+            for group in items["result"].as_array().into_iter().flatten() {
+                if group["id"] == "UncutGems" {
+                    continue;
+                }
+                for item in group["entries"].as_array().into_iter().flatten() {
+                    if let (Some(name), Some(image)) =
+                        (item["text"].as_str(), item["image"].as_str())
+                    {
+                        names.entry(image).or_default().push(name.to_owned());
+                    }
+                }
+            }
+            if names.is_empty() {
+                bail!("The trade site listed no items");
+            }
+            let names: Vec<_> = names.into_iter().collect();
+            let (client, dir) = (&*self, &dir);
+            // One after the other would take most of a minute the first time.
+            let parts: Vec<Result<Vec<Icon>>> = std::thread::scope(|scope| {
+                let threads: Vec<_> = names
+                    .chunks(names.len().div_ceil(DOWNLOADS))
+                    .map(|part| {
+                        let load = |(image, names): &(&str, Vec<String>)| {
+                            client.icon(dir, image, names.clone())
+                        };
+                        scope.spawn(move || part.iter().map(load).collect())
+                    })
+                    .collect();
+                threads.into_iter().map(|t| t.join().expect("no panics in icon")).collect()
+            });
+            crate::log!("item pictures: {} addresses", names.len());
+            self.icons = parts.into_iter().collect::<Result<Vec<_>>>()?.concat();
+        }
+        Ok(&self.icons)
+    }
+
+    fn icon(&self, dir: &Path, image: &str, names: Vec<String>) -> Result<Icon> {
+        let file = dir.join(icon_file(image));
+        let saved =
+            std::fs::read(&file).ok().and_then(|bytes| image::load_from_memory(&bytes).ok());
+        let picture = match saved {
+            Some(picture) => picture,
+            None => {
+                let mut response = self
+                    .agent
+                    .get(format!("{IMAGES}{image}"))
+                    .call()
+                    .context("Cannot download item pictures")?;
+                if response.status() != 200 {
+                    bail!("Item picture error {}", response.status().as_u16());
+                }
+                let bytes = response.body_mut().read_to_vec()?;
+                let picture = image::load_from_memory(&bytes).context("Unreadable item picture")?;
+                // Failing to save only means downloading again next time.
+                let _ = std::fs::write(&file, bytes);
+                picture
+            }
+        };
+        let picture = picture.into_rgba8();
+        let (width, height) = picture.dimensions();
+        let pixels = picture.as_raw().as_chunks().0;
+        Ok(Icon::new(names, pixels, width as usize, height as usize))
+    }
+
+    fn check_limit(&self) -> Result<()> {
+        match self.blocked_until.map(|t| t.saturating_duration_since(Instant::now())) {
+            Some(left) if !left.is_zero() => {
+                bail!("Trade site limit reached. Try again in {} s.", left.as_secs() + 1)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn read(
+        &mut self,
+        response: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    ) -> Result<Value> {
+        let mut response = response.context("Cannot reach the trade site")?;
+        let header = |name: &str| {
+            response.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or_default()
+        };
+        let mut wait = limit_wait(header("x-rate-limit-ip"), header("x-rate-limit-ip-state"));
+        let status = response.status().as_u16();
+        crate::log!(
+            "trade site: {status}, limit \"{}\", used \"{}\", retry after \"{}\"",
+            header("x-rate-limit-ip"),
+            header("x-rate-limit-ip-state"),
+            header("retry-after")
+        );
+        if status == 429 {
+            wait = wait.max(header("retry-after").parse().unwrap_or(60));
+        }
+        if wait > 0 {
+            self.blocked_until = Some(Instant::now() + Duration::from_secs(wait.min(MAX_WAIT)));
+        }
+        if status == 429 {
+            self.check_limit()?;
+        }
+        let body: Result<Value, _> = response.body_mut().read_json();
+        if status != 200 {
+            let message = body.ok().and_then(|b| b["error"]["message"].as_str().map(str::to_owned));
+            bail!("Trade site error {status}: {}", message.unwrap_or_else(|| "no details".into()));
+        }
+        body.context("The trade site sent an unreadable answer")
+    }
+}
+
+/// The part of the address that is unique to the picture, safe to use as a file name.
+fn icon_file(image: &str) -> String {
+    let mut parts = image.rsplit('/');
+    let (name, hash) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+    format!("{hash}-{name}")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '-' })
+        .collect()
+}
+
+/// `growth` collects by what factor each currency's own price in divine orbs changed over 7 days.
+/// The currencies other items are traded for are in the first category.
+fn read_prices(
+    overview: &Value,
+    by_name: &mut HashMap<String, Quote>,
+    growth: &mut HashMap<String, f64>,
+) {
+    let core = &overview["core"];
+    // Every value is in the primary currency; rates convert that into the others.
+    let rate = |currency: &str| {
+        if core["primary"] == currency { Some(1.0) } else { core["rates"][currency].as_f64() }
+    };
+    let (Some(divine), Some(exalted)) = (rate("divine"), rate("exalted")) else { return };
+    let array = |key: &str| overview[key].as_array().into_iter().flatten();
+    let names: HashMap<&str, &str> = array("items")
+        .filter_map(|item| Some((item["id"].as_str()?, item["name"].as_str()?)))
+        .collect();
+    let factor = |line: &Value| Some(1.0 + line["sparkline"]["totalChange"].as_f64()? / 100.0);
+    for line in array("lines").filter(|line| line["maxVolumeCurrency"] == "divine") {
+        if let (Some(id @ ("chaos" | "exalted")), Some(factor)) =
+            (line["id"].as_str(), factor(line))
+        {
+            growth.insert(id.to_owned(), factor);
+        }
+    }
+    by_name.extend(array("lines").filter_map(|line| {
+        let name = names.get(line["id"].as_str()?)?;
+        let value = line["primaryValue"].as_f64()?;
+        let price = ExchangePrice { divine: value * divine, exalted: value * exalted };
+        // Each trend is against the currency the item trades for most, which moves as well.
+        let trend = (line["id"] != "divine")
+            .then(|| Some(factor(line)? * growth.get(line["maxVolumeCurrency"].as_str()?)?))
+            .flatten()
+            .map(|factor| (factor - 1.0) * 100.0);
+        Some(((*name).to_owned(), Quote { price, trend }))
+    }));
+}
+
+/// Seconds to wait after a response. Rules look like "5:10:60" (hits:period:penalty),
+/// and the state repeats that shape with the current hits and any active penalty.
+// shortcut: waits a whole period once a rule is full; track each hit's time if that feels too long.
+fn limit_wait(rules: &str, state: &str) -> u64 {
+    let parse = |s: &str| -> Vec<u64> { s.split(':').filter_map(|n| n.parse().ok()).collect() };
+    rules
+        .split(',')
+        .zip(state.split(','))
+        .map(|(rule, state)| match (&parse(rule)[..], &parse(state)[..]) {
+            (&[max, period, _], &[hits, _, penalty]) => {
+                penalty.max(if hits >= max { period } else { 0 })
+            }
+            _ => 0,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn listings(fetched: &Value, unique: bool) -> Vec<Listing> {
+    fetched["result"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        // Uniques share base types with rares. Asking the site to exclude them would cost a mod filter.
+        .filter(|entry| unique || entry["item"]["rarity"] != "Unique")
+        .filter_map(|entry| {
+            let price = &entry["listing"]["price"];
+            Some(Listing {
+                price: format!("{} {}", price["amount"].as_f64()?, price["currency"].as_str()?),
+                item_level: entry["item"]["ilvl"].as_u64().unwrap_or(0),
+                listed: entry["listing"]["indexed"].as_str()?.get(..10)?.to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// `tolerance` is the share of each roll a listing must reach, e.g. 0.9.
+pub fn query(item: &Item, tolerance: f64) -> Value {
+    let mut query = json!({
+        // Currency is not sold through instant buyout.
+        "status": { "option": if item.rarity == "Currency" { "available" } else { "securable" } },
+    });
+    if item.rarity == "Unique" && !item.name.is_empty() {
+        query["name"] = json!(item.name);
+    }
+    match item.category {
+        Some(category) if !item.exact_base => {
+            query["filters"]["type_filters"]["filters"]["category"] = json!({ "option": category });
+        }
+        _ => query["type"] = json!(item.base),
+    }
+    if let Some(rarity) = rarity_filter(item) {
+        query["filters"]["type_filters"]["filters"]["rarity"] = json!({ "option": rarity });
+    }
+    if let Some(level) = item_level_filter(item) {
+        query["filters"]["type_filters"]["filters"]["ilvl"] = json!({ "min": level });
+    }
+    if let Some(level) = item.gem_level {
+        query["filters"]["misc_filters"]["filters"]["gem_level"] = json!({ "min": level });
+    }
+
+    let limit = |value: f64| (value * tolerance * 100.0).round() / 100.0;
+    for total in item.totals.iter().filter(|t| t.selected) {
+        query["filters"]["equipment_filters"]["filters"][total.id] =
+            json!({ "min": limit(total.value) });
+    }
+
+    let mut all = Vec::new();
+    let mut groups = Vec::new();
+    for m in item.mods.iter().filter(|m| m.selected) {
+        let value = match m.value.map(limit) {
+            Some(limit) if limit < 0.0 => json!({ "max": limit }),
+            Some(limit) => json!({ "min": limit }),
+            None => json!({}),
+        };
+        let mut filters: Vec<Value> =
+            m.ids.iter().map(|id| json!({ "id": id, "value": value })).collect();
+        if filters.len() == 1 {
+            all.append(&mut filters);
+        } else {
+            // Several stats read the same in game; any of them will do.
+            groups.push(json!({ "type": "count", "value": { "min": 1 }, "filters": filters }));
+        }
+    }
+    if !all.is_empty() {
+        groups.push(json!({ "type": "and", "filters": all }));
+    }
+    query["stats"] = json!(groups);
+    json!({ "query": query, "sort": { "price": "asc" } })
+}
+
+/// Left out for magic and rare items, where it would cost a mod filter.
+fn rarity_filter(item: &Item) -> Option<&'static str> {
+    match item.rarity.as_str() {
+        "Normal" => Some("normal"),
+        "Unique" if item.name.is_empty() => Some("unique"),
+        _ => None,
+    }
+}
+
+/// A plain base is worth its item level; on anything else the mods matter more.
+fn item_level_filter(item: &Item) -> Option<u32> {
+    item.item_level.filter(|_| item.rarity == "Normal")
+}
+
+pub fn cost(item: &Item) -> usize {
+    let mut cost = if item.exact_base { 15 } else { 25 };
+    if item.rarity == "Unique" {
+        cost += 5;
+    }
+    let type_filters =
+        usize::from(rarity_filter(item).is_some()) + usize::from(item_level_filter(item).is_some());
+    let totals = item.totals.iter().filter(|t| t.selected).count();
+    if totals > 0 {
+        let first = item.exact_base && type_filters == 0;
+        cost += 5 * totals + if first { 10 } else { 5 };
+    }
+    if type_filters > 0 {
+        cost += 5 * type_filters + if item.exact_base { 10 } else { 0 };
+    }
+    if item.gem_level.is_some() {
+        cost += 15;
+    }
+    let selected = || item.mods.iter().filter(|m| m.selected);
+    if selected().any(|m| m.ids.len() == 1) {
+        cost += 10;
+    }
+    cost + selected()
+        .map(|m| if m.ids.len() == 1 { 5 } else { 15 + 5 * m.ids.len() })
+        .sum::<usize>()
+}
+
+/// Selects the mods that usually decide the price, as many as fit in a search without login.
+pub fn select_defaults(item: &mut Item) {
+    // Waystones are priced by tier; their mods are drawbacks.
+    if item.rarity == "Unique" || item.base.starts_with("Waystone") {
+        return;
+    }
+    const VALUABLE: [&str; 8] = [
+        "Level of all",
+        "Movement Speed",
+        "maximum Life",
+        "Physical Damage",
+        "to Spirit",
+        "Resistance",
+        "Energy Shield",
+        "Critical",
+    ];
+    let rank =
+        |text: &str| VALUABLE.iter().position(|v| text.contains(v)).unwrap_or(VALUABLE.len());
+    let mut order: Vec<usize> = (0..item.mods.len())
+        .filter(|&i| item.mods[i].ids.first().is_some_and(|id| id.starts_with("explicit.")))
+        .collect();
+    order.sort_by_key(|&i| rank(&item.mods[i].text));
+    if let Some(dps) = item.totals.iter_mut().find(|t| t.id == "dps") {
+        dps.selected = true;
+        // Already part of the damage per second.
+        let counted = |text: &str| {
+            text.contains("Attack Speed") || (text.contains("Damage") && !text.contains("Critical"))
+        };
+        order.retain(|&i| !counted(&item.mods[i].text));
+    }
+    for i in order {
+        item.mods[i].selected = true;
+        if cost(item) > MAX_COST {
+            item.mods[i].selected = false;
+        }
+    }
+}
+
+/// The same search on the website, where the user's own login lifts the cost limit.
+pub fn site_url(league: &str, query: &Value) -> String {
+    format!("{SITE}/{}?q={}", encode(league), encode(&query.to_string()))
+}
+
+/// Opens the page of that name, or a search if there is none. For the browser only: the wiki turns
+/// programs away.
+pub fn wiki_url(name: &str) -> String {
+    format!("{WIKI}?search={}&go=Go", encode(name))
+}
+
+fn encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::item::{parse, tests::db};
+
+    #[test]
+    fn builds_query_within_budget() {
+        let text = "Item Class: Rings\nRarity: Rare\nRune Loop\nRuby Ring\n--------\nItem Level: 79\n--------\n\
+            10% increased Attack Speed\n20% reduced Attribute Requirements\n+12% to Fire Resistance\n+100 to maximum Life";
+        let mut item = parse(text, &db()).unwrap();
+        select_defaults(&mut item);
+        assert_eq!(cost(&item), MAX_COST);
+        let q = query(&item, 0.9);
+        assert_eq!(
+            q["query"]["filters"]["type_filters"]["filters"]["category"]["option"],
+            "accessory.ring"
+        );
+        let filters = &q["query"]["stats"][0]["filters"];
+        assert_eq!(filters.as_array().unwrap().len(), 3);
+        assert_eq!(filters[2], json!({ "id": "explicit.life", "value": { "min": 90.0 } }));
+        item.mods[1].selected = true;
+        let q = query(&item, 0.9);
+        assert_eq!(q["query"]["stats"][0]["filters"][1]["value"], json!({ "max": -18.0 }));
+        assert!(cost(&item) > MAX_COST);
+    }
+
+    #[test]
+    fn searches_weapons_by_damage() {
+        let text = "Item Class: Bows\nRarity: Rare\nX\nTemple Maul\n--------\nPhysical Damage: 90-110\n\
+            Attacks per Second: 1.50\n--------\nItem Level: 79\n--------\n\
+            50% increased Physical Damage\n+12% to Fire Resistance";
+        let mut item = parse(text, &db()).unwrap();
+        select_defaults(&mut item);
+        let q = query(&item, 0.5);
+        assert_eq!(
+            q["query"]["filters"]["equipment_filters"]["filters"],
+            json!({ "dps": { "min": 90.0 } })
+        );
+        let filters = &q["query"]["stats"][0]["filters"];
+        assert_eq!(filters, &json!([{ "id": "explicit.fire", "value": { "min": 6.0 } }]));
+        assert_eq!(cost(&item), 50);
+        // What the site charged: one total on an exact base plus one mod, then three totals.
+        item.exact_base = true;
+        assert_eq!(cost(&item), 45);
+        item.mods.iter_mut().for_each(|m| m.selected = false);
+        for id in ["pdps", "edps"] {
+            item.totals.push(crate::item::Total { label: "", id, value: 1.0, selected: true });
+        }
+        assert_eq!(cost(&item), 40);
+    }
+
+    #[test]
+    fn respects_rate_limits() {
+        let rules = "5:10:60,15:60:300";
+        assert_eq!(limit_wait(rules, "1:10:0,1:60:0"), 0);
+        assert_eq!(limit_wait(rules, "5:10:0,5:60:0"), 10);
+        assert_eq!(limit_wait(rules, "5:10:0,15:60:0"), 60);
+        assert_eq!(limit_wait(rules, "6:10:60,6:60:0"), 60);
+        assert_eq!(limit_wait("", ""), 0);
+    }
+
+    #[test]
+    fn reads_exchange_prices() {
+        let overview = json!({
+            "core": { "primary": "divine", "rates": { "exalted": 400.0, "chaos": 14.0 } },
+            "items": [
+                { "id": "omen", "name": "Omen of Chance" }, { "id": "odd", "name": "Odd" },
+                { "id": "chaos", "name": "Chaos Orb" }, { "id": "divine", "name": "Divine Orb" },
+            ],
+            "lines": [
+                { "id": "omen", "primaryValue": 0.5, "maxVolumeCurrency": "chaos", "sparkline": { "totalChange": -25 } },
+                { "id": "chaos", "primaryValue": 0.1, "maxVolumeCurrency": "divine", "sparkline": { "totalChange": 100 } },
+                { "id": "divine", "primaryValue": 1, "maxVolumeCurrency": "chaos", "sparkline": { "totalChange": -50 } },
+                { "id": "unknown", "primaryValue": 1 },
+            ],
+        });
+        let mut prices = HashMap::new();
+        let mut growth = HashMap::from([("divine".to_owned(), 1.0)]);
+        read_prices(&overview, &mut prices, &mut growth);
+        assert_eq!(prices.len(), 3);
+        assert_eq!((prices["Chaos Orb"].trend, prices["Divine Orb"].trend), (Some(100.0), None));
+        let price = ExchangePrice { divine: 0.5, exalted: 200.0 };
+        assert_eq!(prices["Omen of Chance"], Quote { price, trend: Some(50.0) });
+    }
+
+    #[test]
+    fn names_icon_files_safely() {
+        assert_eq!(icon_file("/gen/image/Wz/fdc8/FireRune.png"), "fdc8-FireRune.png");
+        assert_eq!(icon_file(r"/a/..\..\x/C:\b"), "..-..-x-C--b");
+    }
+
+    #[test]
+    fn encodes_urls() {
+        assert!(wiki_url("Aldur's Legacy").ends_with("?search=Aldur%27s%20Legacy&go=Go"));
+        assert_eq!(encode("HC League {\"a\"}"), "HC%20League%20%7B%22a%22%7D");
+    }
+}
