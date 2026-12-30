@@ -18,7 +18,7 @@ use windows_sys::Win32::{
         POINT, RECT, SYSTEMTIME, WPARAM,
     },
     Graphics::{
-        Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute},
+        Dwm::{DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute},
         Gdi::{
             EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
             MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
@@ -65,6 +65,10 @@ const WM_HIDE: u32 = WM_APP + 1;
 const WM_CONFIG: u32 = WM_APP + 2;
 const WM_SHOW: u32 = WM_APP + 3;
 const WM_DASHBOARD: u32 = WM_APP + 4;
+const WM_FIT: u32 = WM_APP + 5;
+const WM_REVEAL: u32 = WM_APP + 6;
+/// The price window appears by then even if it is not ready.
+const REVEAL_LATEST: u32 = 600;
 
 /// How often to look whether the game is still there and the player is busy.
 const TICK: u32 = 2000;
@@ -150,6 +154,8 @@ impl Window {
         match self {
             Self::Tracker => (244.0, 124.0),
             Self::Guide => (340.0, 340.0),
+            // Kept small: it opens during play.
+            Self::Price => (380.0, 680.0),
             _ => (420.0, 680.0),
         }
     }
@@ -181,6 +187,10 @@ struct Shared {
     /// Null until `attach` found them.
     handles: [isize; Window::ALL.len()],
     open: [bool; Window::ALL.len()],
+    /// Of the price window, which is as high as what it shows.
+    price_height: f32,
+    /// The height of the game, for windows at normal size.
+    room: f32,
 }
 
 /// Lets the UI talk to the hotkey thread, which is the only one that shows and hides windows.
@@ -226,6 +236,24 @@ impl Hotkeys {
     /// Opens a window over the game, next to `beside` unless the user gave it a place.
     pub fn show(&self, window: Window, beside: Option<Window>) {
         self.post(WM_SHOW, window as usize, beside.map_or(-1, |b| b as isize));
+    }
+
+    /// Makes the price window as high as this if the game is. Tells how much too high it would be.
+    pub fn fit_price(&self, height: f32) -> f32 {
+        let mut shared = lock(&self.shared);
+        let room = shared.room;
+        let height = height.ceil();
+        if (shared.price_height - height).abs() > 1.0 {
+            shared.price_height = height;
+            drop(shared);
+            self.post(WM_FIT, 0, 0);
+        }
+        height - room
+    }
+
+    /// The price window shows the new item at its final size, so the player may see it.
+    pub fn reveal_price(&self) {
+        self.post(WM_REVEAL, 0, 0);
     }
 
     pub fn hide(&self, window: Window) {
@@ -411,7 +439,13 @@ pub fn start(
     config: Config,
     on_event: impl Fn(Event) + Send + 'static,
 ) -> Hotkeys {
-    let shared = Shared { config, handles: Default::default(), open: Default::default() };
+    let shared = Shared {
+        config,
+        handles: Default::default(),
+        open: Default::default(),
+        price_height: Window::Price.size().1,
+        room: f32::INFINITY,
+    };
     let shared = Arc::new(Mutex::new(shared));
     let ours = Arc::clone(&shared);
     let (tx, rx) = mpsc::channel();
@@ -633,6 +667,7 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
     let mut pad_timer = 0;
     let mut inventory_timer = 0;
     let mut click_timer = 0;
+    let mut reveal_timer = 0;
     let (mut left_down, mut right_down) = (true, true);
     // A key that is down already was pressed before.
     let mut inventory_down = true;
@@ -676,6 +711,16 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
             let picture = Picture::capture(game);
             open.iter().for_each(|window| show(shared, *window, game, None));
             picture
+        }
+    };
+    let reveal = |timer: &mut usize| {
+        // SAFETY: the window lives as long as the process, and the timer is this thread's.
+        unsafe {
+            cloak(lock(shared).handles[Window::Price as usize] as HWND, false);
+            if *timer != 0 {
+                KillTimer(null_mut(), *timer);
+                *timer = 0;
+            }
         }
     };
     // SAFETY: see `start`.
@@ -748,6 +793,10 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
                     {
                         on_event(Event::Inventory(take_picture(game, covers_inventory)));
                     }
+                }
+                WM_REVEAL => reveal(&mut reveal_timer),
+                WM_TIMER if reveal_timer != 0 && msg.wParam == reveal_timer => {
+                    reveal(&mut reveal_timer);
                 }
                 // A click on the game is done with the price. The game gets the click as always.
                 WM_TIMER if click_timer != 0 && msg.wParam == click_timer => {
@@ -876,6 +925,11 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
                             others
                                 .filter(|w| **w != Window::Price)
                                 .for_each(|window| hide(shared, *window));
+                            if second.is_none() && !is_open(&Window::Price) {
+                                cloak(lock(shared).handles[Window::Price as usize] as HWND, true);
+                                reveal_timer =
+                                    SetTimer(null_mut(), reveal_timer, REVEAL_LATEST, None);
+                            }
                             present(Window::Price, game, second, None);
                         }
                     }
@@ -910,6 +964,7 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
                     present(Window::ALL[msg.wParam], game, second, beside);
                 }
                 WM_HIDE => hide(shared, Window::ALL[msg.wParam]),
+                WM_FIT if is_open(&Window::Price) => show(shared, Window::Price, game, None),
                 WM_DASHBOARD => {
                     if let Some(away) = away.take() {
                         lower(dashboard, game, &away);
@@ -975,6 +1030,11 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
     }
 }
 
+/// The top of a window that must not hang over the bottom of the game, nor over its top.
+fn inside(top: i32, height: i32, game: RECT) -> i32 {
+    top.min(game.bottom - height).max(game.top)
+}
+
 /// Whether a key went down since the last look, from what `GetAsyncKeyState` says. `down` is whether
 /// it was then.
 fn pressed(down: &mut bool, state: i16) -> bool {
@@ -988,6 +1048,17 @@ fn pressed(down: &mut bool, state: i16) -> bool {
 fn covers_inventory(window: RECT, game: RECT) -> bool {
     let height = game.bottom - game.top;
     window.right > game.right - height * 77 / 100 || window.bottom > game.bottom - height * 3 / 100
+}
+
+/// A cloaked window is drawn like any other, but not seen. A hidden one would not be drawn, so its
+/// size could not be known before it shows.
+unsafe fn cloak(window: HWND, on: bool) {
+    let on = i32::from(on);
+    // SAFETY: the value outlives the call and its size is passed along.
+    unsafe {
+        let value = (&raw const on).cast();
+        DwmSetWindowAttribute(window, DWMWA_CLOAK as u32, value, size_of::<i32>() as u32);
+    }
 }
 
 /// Without this a window fades out, and would still be in a picture taken right after.
@@ -1144,9 +1215,9 @@ unsafe fn wait_until_hidden(shared: &Mutex<Shared>, windows: &[Window]) {
 /// it is.
 unsafe fn show(shared: &Mutex<Shared>, window: Window, game: HWND, beside: Option<Window>) {
     // Not locked during the calls below: some wait for the UI thread, which may want the lock.
-    let (config, handles, open) = {
+    let (config, handles, open, price_height) = {
         let shared = lock(shared);
-        (shared.config, shared.handles, shared.open)
+        (shared.config, shared.handles, shared.open, shared.price_height)
     };
     let handle = handles[window as usize] as HWND;
     if handle.is_null() {
@@ -1168,7 +1239,9 @@ unsafe fn show(shared: &Mutex<Shared>, window: Window, game: HWND, beside: Optio
         let mut area = RECT::default();
         GetWindowRect(game, &mut area);
         let scale = GetDpiForWindow(game).max(96) as f32 / 96.0 * config.size;
+        lock(shared).room = (area.bottom - area.top) as f32 / scale;
         let (width, height) = window.size();
+        let height = if window == Window::Price { price_height } else { height };
         let width = (width * scale).round() as i32;
         let height = ((height * scale).round() as i32).min(area.bottom - area.top);
         let on_screen = |(x, y): &(i32, i32)| {
@@ -1190,7 +1263,12 @@ unsafe fn show(shared: &Mutex<Shared>, window: Window, game: HWND, beside: Optio
             let size = (width, height);
             default_place(window, area, size, config.side, cursor().0, beside.map(area_of), &taken)
         });
+        let mut now = RECT::default();
+        GetWindowRect(handle, &mut now);
         let stays = open[window as usize] && place.is_none();
+        let (x, y) = if stays { (now.left, now.top) } else { (x, y) };
+        // It may have grown.
+        let y = if window == Window::Price { inside(y, height, area) } else { y };
         let done = SetWindowPos(
             handle,
             HWND_TOPMOST,
@@ -1198,10 +1276,7 @@ unsafe fn show(shared: &Mutex<Shared>, window: Window, game: HWND, beside: Optio
             y,
             width,
             height,
-            SWP_NOACTIVATE
-                | SWP_SHOWWINDOW
-                | SWP_ASYNCWINDOWPOS
-                | if stays { SWP_NOMOVE } else { 0 },
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
         );
         // The small ones never cover what the player opened to read.
         if window.stays() {
@@ -1330,6 +1405,13 @@ mod tests {
         assert_eq!(pad_hotkey(pad, u16::MAX, hold | check), None);
         assert_eq!(pad_hotkey(Pad { hold: 0, ..pad }, 0, check), None);
         assert_eq!((stick(0), stick(-7000), stick(32767), stick(i16::MIN)), (0.0, 0.0, 1.0, -1.0));
+    }
+
+    #[test]
+    fn keeps_a_grown_window_inside_the_game() {
+        let game = RECT { left: 0, top: 100, right: 1920, bottom: 1180 };
+        assert_eq!([300, 700, 0].map(|top| inside(top, 600, game)), [300, 580, 100]);
+        assert_eq!(inside(300, 1080, game), 100);
     }
 
     #[test]

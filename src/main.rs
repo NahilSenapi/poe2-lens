@@ -63,7 +63,7 @@ enum Event {
     Found(u64, anyhow::Result<Answer>),
     Read(Reading),
     /// Carries a search number as well. `None` if no ritual window is open.
-    Ritual(u64, anyhow::Result<Option<Vec<Stack>>>),
+    Ritual(u64, anyhow::Result<Option<Ritual>>),
     /// Gold and XP, read because the player opened the inventory.
     Tracked {
         taken: Instant,
@@ -77,6 +77,9 @@ enum Event {
     /// The newest version, `None` if GitHub shows none.
     Update(anyhow::Result<Option<String>>),
 }
+
+/// What a ritual window offers, and how many squares hold something else.
+type Ritual = (Vec<Stack>, usize);
 
 /// What one picture of the game showed.
 struct Reading {
@@ -130,6 +133,8 @@ enum Update {
     Done(anyhow::Result<Option<String>>),
 }
 
+/// More would only make the price window cover more of the game.
+const LISTINGS: usize = 5;
 const NOTHING_TO_PRICE: &str = "The mouse is not on an item, and no ritual window is open. Items on the ground must be picked up first.";
 const GUESSED: &str = "~ Several maps were run between two readings, so this is divided by time.";
 
@@ -210,7 +215,7 @@ struct App {
     /// The tab the last reading replaced: its name and what it held.
     replaced: Option<(String, stash::Tab)>,
     /// The last ritual window read, shown until the next price check.
-    ritual: Option<Vec<Stack>>,
+    ritual: Option<Ritual>,
     /// How reading the screen went, shown under the tabs.
     status: Option<String>,
     /// A picture is being read.
@@ -224,6 +229,14 @@ struct App {
     notice: Option<String>,
     tolerance: f64,
     search: Search,
+    /// How many listings the price window has room for.
+    listings: usize,
+    /// The height kept for the answer while waiting for it, so the window does not jump.
+    answer_height: f32,
+    /// A new item was checked and the price window has not appeared yet.
+    unseen: bool,
+    /// The price window was drawn at its final size.
+    ready: bool,
     search_number: u64,
     /// The league whose castles were last asked for, and when.
     castles_asked: Option<(String, Instant)>,
@@ -363,6 +376,10 @@ impl App {
             notice: None,
             tolerance: 0.9,
             search: Search::Idle,
+            listings: LISTINGS,
+            answer_height: 0.0,
+            unseen: false,
+            ready: false,
             search_number: 0,
             castles_asked: None,
             castles: None,
@@ -420,6 +437,7 @@ impl App {
             }
             Event::Overlay(overlay::Event::Copied(text)) => {
                 self.tab = Tab::Price;
+                self.unseen = true;
                 self.ritual = None;
                 self.status = None;
                 self.copied = Some(text);
@@ -429,6 +447,7 @@ impl App {
                 if self.settings.second_screen {
                     self.tab = Tab::Price;
                 }
+                self.unseen = true;
                 self.ritual = None;
                 self.status = None;
                 self.copied = None;
@@ -671,6 +690,8 @@ impl App {
         let Some(item) = &self.item else { return };
         self.search_number += 1;
         self.search = Search::Running;
+        self.listings = LISTINGS;
+        self.answer_height = 0.0;
         let query = trade::query(item, self.tolerance);
         log!("search {} in {}: {query}", self.search_number, self.league);
         let _ = self.requests.send(Request::Search {
@@ -678,7 +699,7 @@ impl App {
             league: self.league.clone(),
             query,
             unique: item.rarity == "Unique",
-            exchange: (item.category.is_none() && item.name.is_empty()).then(|| item.base.clone()),
+            exchange: sold_on_exchange(item).then(|| item.base.clone()),
         });
     }
 
@@ -771,8 +792,8 @@ impl App {
 
     fn price_tab(&mut self, ui: &mut egui::Ui) {
         let (check, read) = (self.settings.check.label(), self.settings.read.label());
-        if let Some(items) = &self.ritual {
-            ritual_items(ui, items, &check);
+        if let Some((items, unknown)) = &self.ritual {
+            ritual_items(ui, items, *unknown, &check);
             return;
         }
         if let Some(error) = self.load_error.clone() {
@@ -829,31 +850,37 @@ impl App {
 
         ui.add_space(4.0);
         // An exchange price is already the whole answer.
-        if !matches!(self.search, Search::Done(Ok(Answer::Exchange(_)))) {
-            let fits = trade::cost(item) <= trade::MAX_COST;
-            let search = theme::main_button(ui, fits, "Search").clicked();
-            if !fits {
-                ui.colored_label(
-                    theme::MUTED,
-                    "Too many filters for a search without login. Clear some, or open it on the trade site.",
-                );
+        let exchange = matches!(self.search, Search::Done(Ok(Answer::Exchange(_))));
+        let fits = trade::cost(item) <= trade::MAX_COST;
+        if !fits {
+            ui.colored_label(
+                theme::MUTED,
+                "Too many filters for a search without login. Clear some, or open it on the trade site.",
+            );
+        }
+        let running = !matches!(self.search, Search::Done(_));
+        let mut height = 0.0;
+        theme::section(ui, |ui| {
+            if !running {
+                ui.set_min_height(self.answer_height);
             }
-            if search {
+            self.results(ui);
+            height = ui.min_rect().height();
+        });
+        if running {
+            self.answer_height = height;
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if fits && !exchange && theme::key(ui, "Search again").clicked() {
                 self.start_search();
             }
-            ui.add_space(4.0);
-        }
-        theme::section(ui, |ui| self.results(ui));
-        ui.vertical_centered(|ui| {
-            if theme::key(ui, "Open on trade site").clicked()
-                && let Some(item) = &self.item
-            {
+            let Some(item) = &self.item else { return };
+            if theme::key(ui, "Trade site").on_hover_text("Open it in your browser").clicked() {
                 let query = trade::query(item, self.tolerance);
                 overlay::open_url(&trade::site_url(&self.league, &query));
             }
-            if theme::key(ui, "Open on the wiki").clicked()
-                && let Some(item) = &self.item
-            {
+            if theme::key(ui, "Wiki").on_hover_text("Open it in your browser").clicked() {
                 let name = match item.rarity.as_str() {
                     "Unique" if !item.name.is_empty() => &item.name,
                     _ => item.base.split(" (").next().unwrap_or_default(),
@@ -863,9 +890,30 @@ impl App {
         });
     }
 
+    /// As high as the answer will most likely be.
+    fn searching(&self, ui: &mut egui::Ui) {
+        let exchange = self.item.as_ref().is_some_and(sold_on_exchange);
+        ui.vertical_centered(|ui| {
+            ui.label(if exchange { "Currency exchange price" } else { "Cheapest listing" });
+            theme::figure(ui, "...");
+            ui.colored_label(theme::MUTED, "Searching");
+            if exchange {
+                // The change in 7 days, or where the price is from.
+                ui.label("");
+            }
+        });
+        if !exchange {
+            ui.add_space(4.0);
+            theme::row_header(ui, &[(0.0, "Price"), (0.45, "Item level"), (0.72, "Listed")]);
+            for _ in 0..self.listings {
+                theme::row(ui, &[]);
+            }
+        }
+    }
+
     fn results(&self, ui: &mut egui::Ui) {
         let results = match &self.search {
-            Search::Idle | Search::Running => return waiting(ui, "Searching"),
+            Search::Idle | Search::Running => return self.searching(ui),
             Search::Done(Err(error)) => {
                 ui.colored_label(theme::ERROR, format!("{error:#}"));
                 return;
@@ -894,7 +942,7 @@ impl App {
         });
         ui.add_space(4.0);
         theme::row_header(ui, &[(0.0, "Price"), (0.45, "Item level"), (0.72, "Listed")]);
-        for listing in &results.listings {
+        for listing in results.listings.iter().take(self.listings) {
             let level = match listing.item_level {
                 0 => "-".to_owned(),
                 level => level.to_string(),
@@ -1915,7 +1963,8 @@ impl App {
         let controller = self.controller.filter(|_| pad.hold != 0);
         let hints = if controller.is_some() { 32.0 } else { 0.0 };
         let area = egui::ScrollArea::vertical().id_salt(tab as u8).auto_shrink(false);
-        area.max_height(ui.available_height() - hints).show(ui, |ui| {
+        let whole = ui.ctx().content_rect().height();
+        let shown = area.max_height(ui.available_height() - hints).show(ui, |ui| {
             scroll_by(ui, by);
             match tab {
                 Tab::Home => self.home_tab(ui),
@@ -1930,6 +1979,28 @@ impl App {
                 Tab::About => self.about_tab(ui),
             }
         });
+        if window == Some(Window::Price) {
+            let around = whole - shown.inner_rect.height();
+            let over = self.hotkeys.fit_price(shown.content_size.y + around);
+            // Too long for the screen: rather fewer listings than having to scroll.
+            let shorten = over > 0.0 && self.item.is_some() && self.listings > 3;
+            if shorten {
+                self.listings -= 1;
+                self.answer_height = 0.0;
+                ui.ctx().request_repaint();
+            }
+            let wanted = shown.content_size.y + around - over.max(0.0);
+            if !self.unseen || shorten || (whole - wanted).abs() > 2.0 {
+                self.ready = false;
+            } else if self.ready {
+                self.hotkeys.reveal_price();
+                self.unseen = false;
+            } else {
+                // Only the next frame is sure to find this one on the window.
+                self.ready = true;
+                ui.ctx().request_repaint();
+            }
+        }
         let Some(controller) = controller else { return };
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -1968,7 +2039,7 @@ impl App {
                 Window::Guide => self.guide(ui),
                 _ => {
                     self.strip(ui, window);
-                    ui.add_space(8.0);
+                    ui.add_space(if window == Window::Price { 2.0 } else { 8.0 });
                     self.page(ui, Tab::of(window), Some(window));
                 }
             }
@@ -2252,6 +2323,10 @@ fn hotkey_choice(
 }
 
 /// The item as the game shows it. Clicking a mod adds it to the search or takes it out.
+fn sold_on_exchange(item: &Item) -> bool {
+    item.category.is_none() && item.name.is_empty()
+}
+
 fn item_details(
     ui: &mut egui::Ui,
     item: &mut Item,
@@ -2259,7 +2334,9 @@ fn item_details(
     deadly: &mut BTreeSet<String>,
 ) {
     let waystone = item.base.starts_with("Waystone");
+    let sides = if waystone || item.mods.iter().any(|m| m.tier.is_some()) { 56.0 } else { 0.0 };
     ui.vertical_centered(|ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
         let danger = item.mods.iter().filter(|m| deadly.contains(&item::wording(&m.text))).count();
         if waystone && danger > 0 {
             let plural = if danger == 1 { "" } else { "s" };
@@ -2298,12 +2375,12 @@ fn item_details(
                 true => theme::MOD,
                 false => theme::MUTED,
             };
-            let text = RichText::new(&m.text).color(color);
+            let text = RichText::new(&m.text).color(color).size(14.0);
             let button = egui::Button::selectable(m.selected, text).wrap();
             let response = ui
                 .scope(|ui| {
                     // Leaves room for the tier on the left, and the same on the right.
-                    ui.set_max_width(ui.available_width() - 56.0);
+                    ui.set_max_width(ui.available_width() - sides);
                     ui.spacing_mut().button_padding = vec2(6.0, 1.0);
                     ui.add_enabled(searchable, button)
                 })
@@ -2523,14 +2600,14 @@ fn read_ritual(
     client: &mut trade::Client,
     league: &str,
     picture: &Picture,
-) -> anyhow::Result<Option<Vec<Stack>>> {
+) -> anyhow::Result<Option<Ritual>> {
     let words = picture.words()?;
-    let open = scan::ritual_title(&words).is_some();
+    let open = scan::ritual_title(&words, picture.height).is_some();
     log!("text recognition: {} words, ritual window: {open}", words.len());
     if !open {
         return Ok(None);
     }
-    let items = scan::ritual(picture, &words, client.icons()?).unwrap_or_default();
+    let (items, unknown) = scan::ritual(picture, &words, client.icons()?).unwrap_or_default();
     let items: Vec<_> = items
         .into_iter()
         // Tiers of one currency look the same here, so this names the lowest.
@@ -2539,11 +2616,11 @@ fn read_ritual(
             scan::Match::Either(a, b) => (format!("{} or {}", a.names[0], b.names[0]), count),
         })
         .collect();
-    priced(client, league, items).map(Some)
+    Ok(Some((priced(client, league, items)?, unknown)))
 }
 
 /// What the price window lists, or says instead.
-fn ritual_or_notice(found: anyhow::Result<Option<Vec<Stack>>>) -> Result<Vec<Stack>, String> {
+fn ritual_or_notice(found: anyhow::Result<Option<Ritual>>) -> Result<Ritual, String> {
     found.map_err(|error| format!("{error:#}"))?.ok_or_else(|| NOTHING_TO_PRICE.to_owned())
 }
 
@@ -2560,7 +2637,17 @@ fn priced(
     Ok(counts.into_iter().map(stack).collect())
 }
 
-fn ritual_items(ui: &mut egui::Ui, items: &[Stack], check: &str) {
+/// Counts squares, because equipment covers several.
+fn not_listed(unknown: usize) -> Option<String> {
+    let squares = match unknown {
+        0 => return None,
+        1 => "1 more square holds".to_owned(),
+        _ => format!("{unknown} more squares hold"),
+    };
+    Some(format!("{squares} equipment, or something not recognised."))
+}
+
+fn ritual_items(ui: &mut egui::Ui, items: &[Stack], unknown: usize, check: &str) {
     theme::title(ui, &["Ritual"], theme::TEXT);
     theme::section(ui, |ui| {
         if items.is_empty() {
@@ -2568,10 +2655,13 @@ fn ritual_items(ui: &mut egui::Ui, items: &[Stack], check: &str) {
         } else {
             stack_rows(ui, items);
         }
+        if let Some(text) = not_listed(unknown) {
+            ui.label(text);
+        }
     });
     ui.colored_label(
         theme::MUTED,
-        format!("Shows items that stack. Greater and Perfect currency looks like the basic one. Hover equipment, and anything shown with two names, and press {check}."),
+        format!("Greater and Perfect currency looks like the basic one. For what is not listed, or shown with two names, hover it and press {check}."),
     );
 }
 
@@ -3170,9 +3260,16 @@ mod tests {
     fn says_why_there_are_no_ritual_prices() {
         assert_eq!(ritual_or_notice(Ok(None)).unwrap_err(), NOTHING_TO_PRICE);
         // An open window without anything known is still a ritual window.
-        assert!(ritual_or_notice(Ok(Some(Vec::new()))).unwrap().is_empty());
+        assert_eq!(ritual_or_notice(Ok(Some((Vec::new(), 2)))).unwrap(), (Vec::new(), 2));
         let offline = anyhow::anyhow!("offline").context("Cannot load prices");
         assert_eq!(ritual_or_notice(Err(offline)).unwrap_err(), "Cannot load prices: offline");
+    }
+
+    #[test]
+    fn says_how_much_is_not_listed() {
+        assert_eq!(not_listed(0), None);
+        assert!(not_listed(1).unwrap().starts_with("1 more square holds "));
+        assert!(not_listed(4).unwrap().starts_with("4 more squares hold "));
     }
 
     #[test]

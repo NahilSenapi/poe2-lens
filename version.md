@@ -18,10 +18,15 @@ The version number lives in `Cargo.toml`. Add an entry here for each one; `relea
 - XP of a map is shown as a number instead of a share of the level
 - The price-check key also prices an open ritual window, when the mouse is not on an item. Ctrl+Shift+D now reads only gold and XP
 - The price window shows only the price check: no buttons for other pages, and the price-check key closes the Session and League windows
+- Below the ritual prices, how many squares of the window hold equipment or something not recognised
+- The price window is smaller: narrower, a slim top bar, the 5 cheapest listings, and its buttons in one row
+- The price window is as high as what it shows, so nothing needs scrolling, and it appears at that size at once. If an item is too long for the screen, it shows fewer listings
+- New look: deep aubergine cloth with a faint woven lily, brighter gold and wine-red title plates, instead of grey stone
 - A click on the game closes the price window. The other windows stay until Esc
 - Fixed: the endgame town counted as a map
 - Fixed: the time in a map was lost when the game crashed or was closed in it
 - Fixed: XP read before the level was known was left out of a map
+- Fixed: an open ritual window was often not found, or taken to be where another text says "Favours"
 - Fixed: ritual items could be missed or get the wrong name, because the place of the window's title was measured wrong
 - Fixed: one item picture that could not be loaded stopped all ritual prices
 - Fixed: the leveling guide went back to old steps in town after a zone that only first characters need, and jumped ahead after a short look into a later zone

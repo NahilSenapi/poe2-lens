@@ -236,13 +236,14 @@ pub enum Match<'a> {
 }
 
 /// Stackable items in the ritual window, or `None` if it is not open.
-/// Equipment looks alike whatever it is worth, so it is left out.
+/// Equipment looks alike whatever it is worth, so it is left out. Also how many squares hold
+/// something that is not among the items.
 pub fn ritual<'a>(
     picture: &Picture,
     words: &[Word],
     icons: &'a [Icon],
-) -> Option<Vec<(Match<'a>, u32)>> {
-    let title = ritual_title(words)?;
+) -> Option<(Vec<(Match<'a>, u32)>, usize)> {
+    let title = ritual_title(words, picture.height)?;
     let cell = RITUAL_CELL * picture.height as f32;
     let (x, y) = title_center(picture, title);
     let left = x - cell * RITUAL_COLUMNS as f32 / 2.0;
@@ -267,7 +268,7 @@ pub fn ritual<'a>(
         "ritual: grid at {left:.0}, {top:.0}, cells of {cell:.1}; {} known, {unknown} not",
         items.len()
     );
-    Some(items)
+    Some((items, unknown))
 }
 
 /// Skips empty cells quickly.
@@ -276,21 +277,49 @@ fn is_dark(picture: &Picture, x: f32, y: f32, size: f32) -> bool {
     inside.pixels.iter().all(|[b, g, r, _]| *b.max(g).max(r) < 70)
 }
 
+/// Windows may take part of the frame for a full stop.
+fn is_favours(word: &Word) -> bool {
+    word.text.trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case("favours")
+}
+
+/// The ritual window's title. `height` is that of the screen.
+pub fn ritual_title(words: &[Word], height: usize) -> Option<&Word> {
+    let height = height as f32;
+    let center = |word: &Word| (word.x + word.width / 2.0, word.y + word.height / 2.0);
+    // The window shows the player's tribute right below its title.
+    let has_tribute = |title: &Word| {
+        words.iter().filter(|word| word.text.to_lowercase().contains("tribute")).any(|word| {
+            let ((x, y), (left, top)) = (center(word), center(title));
+            (x - left).abs() < 0.1 * height && (0.04..0.1).contains(&((y - top) / height))
+        })
+    };
+    // Other text on the screen can have the word too, but smaller.
+    let titles = words.iter().filter(|word| is_favours(word) && word.height > 0.011 * height);
+    titles.max_by(|a, b| {
+        has_tribute(a).cmp(&has_tribute(b)).then_with(|| a.height.total_cmp(&b.height))
+    })
+}
+
 /// In a picture of the whole screen Windows places a word up to 60 pixels beside where it is, which
 /// would shift the grid by most of a cell. Reading only the part around it gets that right.
 fn title_center(picture: &Picture, title: &Word) -> (f32, f32) {
-    let center = |word: &Word| (word.x + word.width / 2.0, word.y + word.height / 2.0);
     let (x, y) = (title.x - title.height * 4.0, title.y - title.height);
     let (width, height) = (title.width + title.height * 8.0, title.height * 3.0);
-    let around = picture.cut(x, y, width, height, width as usize, height as usize);
-    match around.words().ok().as_deref().and_then(ritual_title).map(center) {
-        Some((inside, down)) => (x + inside, y + down),
-        None => center(title),
+    let mut center = (title.x + title.width / 2.0, title.y + title.height / 2.0);
+    for scale in [1.0, 2.0, 1.5] {
+        let size = |length: f32| (length * scale) as usize;
+        let around = picture.cut(x, y, width, height, size(width), size(height));
+        let words = around.words().unwrap_or_default();
+        if let Some(word) = words.iter().find(|word| is_favours(word)) {
+            center =
+                (x + (word.x + word.width / 2.0) / scale, y + (word.y + word.height / 2.0) / scale);
+            // With a full stop it is wider than it should be.
+            if word.text.chars().all(char::is_alphanumeric) {
+                break;
+            }
+        }
     }
-}
-
-pub fn ritual_title(words: &[Word]) -> Option<&Word> {
-    words.iter().find(|word| word.text.eq_ignore_ascii_case("favours"))
+    center
 }
 
 fn identify<'a>(
@@ -559,6 +588,22 @@ mod tests {
     }
 
     #[test]
+    fn tells_the_ritual_title_from_other_words() {
+        let word =
+            |text: &str, x, y, width, height| Word { text: text.into(), x, y, width, height };
+        let at = |words: &[Word]| ritual_title(words, 1600).map(|title| title.x);
+        // As Windows read a real window, whose title came after the same word elsewhere.
+        let other = || word("Favours", 1080.0, 536.0, 70.0, 20.0);
+        let title = || word("FAVOURS.", 757.0, 177.0, 177.0, 33.0);
+        let tribute = || word("TRIBUTE", 855.0, 288.0, 131.0, 27.0);
+        assert_eq!(at(&[other(), title(), tribute()]), Some(757.0));
+        assert_eq!(at(&[other(), title()]), Some(757.0));
+        assert_eq!(at(&[word("FAVOURS", 757.0, 177.0, 146.0, 27.0)]), Some(757.0));
+        // Too small for the title.
+        assert_eq!(at(&[word("favours", 90.0, 900.0, 60.0, 14.0), tribute()]), None);
+    }
+
+    #[test]
     fn finds_the_true_place_of_the_ritual_title() {
         let image = include_bytes!("../assets/test-ritual-title.png");
         let image = image::load_from_memory(image).unwrap().into_rgba8();
@@ -596,7 +641,9 @@ mod tests {
                 picture.pixels[y * 1400 + x] = [b, g, r, 0];
             }
         }
-        let found = ritual(&picture, &[title], &icons).unwrap();
+        let (found, unknown) = ritual(&picture, &[title], &icons).unwrap();
+        // The third one is like none of the pictures.
+        assert_eq!(unknown, 1);
         let names: Vec<_> = found
             .iter()
             .map(|(found, _)| match found {
@@ -608,7 +655,7 @@ mod tests {
         // Two pictures that cannot be told apart.
         let mut icons = icons;
         icons.push(Icon::new(vec!["twin".into()], &art(1), 64, 64));
-        let found = ritual(
+        let (found, _) = ritual(
             &picture,
             &[Word { text: "FAVOURS".into(), x: 560.0, y: 100.0, width: 200.0, height: 20.0 }],
             &icons,

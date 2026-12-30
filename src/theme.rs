@@ -1,5 +1,5 @@
-//! Colours, fonts and the hand-drawn pieces that give the windows the look of the game's own: dark
-//! stone, bevelled gold frames, name plates and red gems, with pointed arches for navigation.
+//! Colours, fonts and the hand-drawn pieces that give the windows the look of the game's own: bevelled
+//! gold frames, name plates and red gems, on aubergine damask, with pointed arches for navigation.
 use crate::settings::Controller;
 use eframe::egui::{
     self, Align2, Color32, ColorImage, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
@@ -9,31 +9,31 @@ use eframe::egui::{
 use std::f32::consts::PI;
 
 /// Behind the arches.
-pub const BACKGROUND: Color32 = Color32::from_rgb(11, 11, 12);
+pub const BACKGROUND: Color32 = Color32::from_rgb(13, 8, 16);
 /// The page that the open arch leads to.
-const PAGE: Color32 = Color32::from_rgb(27, 26, 26);
+const PAGE: Color32 = Color32::from_rgb(41, 26, 46);
 /// A panel cut into the page.
-const SUNKEN: Color32 = Color32::from_rgb(14, 14, 15);
-const ROW: Color32 = Color32::from_rgb(48, 42, 34);
-const ROW_DARK: Color32 = Color32::from_rgb(20, 18, 16);
-const RAISED: Color32 = Color32::from_rgb(46, 39, 30);
-const SELECTED: Color32 = Color32::from_rgb(70, 57, 37);
-const GOLD: Color32 = Color32::from_rgb(170, 138, 80);
-pub const GOLD_LIT: Color32 = Color32::from_rgb(236, 210, 150);
-const GOLD_DIM: Color32 = Color32::from_rgb(82, 64, 37);
-const GOLD_DARK: Color32 = Color32::from_rgb(38, 28, 15);
+const SUNKEN: Color32 = Color32::from_rgb(18, 11, 21);
+const ROW: Color32 = Color32::from_rgb(54, 37, 58);
+const ROW_DARK: Color32 = Color32::from_rgb(25, 16, 29);
+const RAISED: Color32 = Color32::from_rgb(52, 35, 55);
+const SELECTED: Color32 = Color32::from_rgb(84, 55, 82);
+const GOLD: Color32 = Color32::from_rgb(190, 150, 84);
+pub const GOLD_LIT: Color32 = Color32::from_rgb(244, 218, 160);
+const GOLD_DIM: Color32 = Color32::from_rgb(98, 73, 48);
+const GOLD_DARK: Color32 = Color32::from_rgb(40, 24, 22);
 /// Where light hits polished metal.
-const GLINT: Color32 = Color32::from_rgb(255, 246, 214);
+const GLINT: Color32 = Color32::from_rgb(255, 248, 224);
 const BLOOD: Color32 = Color32::from_rgb(112, 20, 24);
 const BLOOD_LIT: Color32 = Color32::from_rgb(176, 38, 40);
 /// The frames of buttons, paler than the gold of the windows.
-const BRONZE: Color32 = Color32::from_rgb(148, 126, 98);
-const BRONZE_LIT: Color32 = Color32::from_rgb(222, 194, 150);
+const BRONZE: Color32 = Color32::from_rgb(168, 137, 98);
+const BRONZE_LIT: Color32 = Color32::from_rgb(236, 206, 154);
 /// The light that comes up from the bottom of a button.
-const EMBER: Color32 = Color32::from_rgb(92, 48, 18);
-const EMBER_LIT: Color32 = Color32::from_rgb(168, 88, 28);
-pub const TEXT: Color32 = Color32::from_rgb(230, 219, 194);
-pub const MUTED: Color32 = Color32::from_rgb(164, 152, 129);
+const EMBER: Color32 = Color32::from_rgb(76, 36, 74);
+const EMBER_LIT: Color32 = Color32::from_rgb(136, 64, 122);
+pub const TEXT: Color32 = Color32::from_rgb(238, 228, 210);
+pub const MUTED: Color32 = Color32::from_rgb(178, 162, 164);
 pub const MOD: Color32 = Color32::from_rgb(142, 142, 255);
 pub const PREFIX: Color32 = Color32::from_rgb(236, 128, 112);
 pub const SUFFIX: Color32 = Color32::from_rgb(118, 182, 232);
@@ -83,6 +83,8 @@ pub fn apply(ctx: &egui::Context) {
     ctx.data_mut(|data| data.insert_temp(Id::unique("stone"), stone));
     let wear = ctx.load_texture("wear", wear(), TextureOptions::LINEAR_REPEAT);
     ctx.data_mut(|data| data.insert_temp(Id::unique("wear"), wear));
+    let damask = ctx.load_texture("damask", damask(), TextureOptions::LINEAR_REPEAT);
+    ctx.data_mut(|data| data.insert_temp(Id::unique("damask"), damask));
 
     ctx.set_theme(egui::Theme::Dark);
     ctx.all_styles_mut(|style| {
@@ -97,6 +99,7 @@ pub fn apply(ctx: &egui::Context) {
             style.text_styles.insert(kind, FontId::proportional(size));
         }
         let visuals = &mut style.visuals;
+        visuals.extreme_bg_color = SUNKEN;
         visuals.window_fill = RAISED;
         visuals.window_stroke = Stroke::new(1.0, GOLD_DIM);
         visuals.selection.bg_fill = SELECTED;
@@ -189,7 +192,7 @@ fn wear() -> ColorImage {
     ColorImage::new([SIZE, SIZE], pixels.collect())
 }
 
-/// Grain for the stone, light and dark on see-through, made to repeat without a seam.
+/// Grain for the cloth, light and dark on see-through, made to repeat without a seam.
 fn stone() -> ColorImage {
     const SIZE: usize = 128;
     let blotches = |x, y, cell| blotches(x, y, cell, SIZE);
@@ -199,12 +202,67 @@ fn stone() -> ColorImage {
         let light = grain - 0.5;
         let strength = (light.abs() * 150.0).min(60.0) as u8;
         if light > 0.0 {
-            Color32::from_rgba_unmultiplied(150, 132, 104, strength / 2)
+            Color32::from_rgba_unmultiplied(164, 130, 160, strength / 2)
         } else {
             Color32::from_black_alpha(strength)
         }
     });
     ColorImage::new([SIZE, SIZE], pixels.collect())
+}
+
+/// One repeat of the woven pattern, in points.
+const REPEAT: egui::Vec2 = vec2(104.0, 156.0);
+
+/// How much raised thread there is at a place in the weave, from 0 to 1: rows of pointed ovals,
+/// each around a lily, every other row moved by half.
+fn thread(x: f32, y: f32) -> f32 {
+    let wave = 2.0 * PI / REPEAT.y;
+    // 1 within the shape, 0 outside, with a soft edge.
+    let cover = |inside: f32| (inside + 0.5).clamp(0.0, 1.0);
+    let leaf = |x: f32, y: f32, angle: f32, length: f32, width: f32| {
+        let along = (x * angle.sin() - y * angle.cos()) / length;
+        let across = (x * angle.cos() + y * angle.sin()).abs();
+        if !(0.0..=1.0).contains(&along) {
+            return 0.0;
+        }
+        let half = width * (PI * along.powf(1.3)).sin();
+        // A vein is left open along the middle.
+        cover(half - across) * cover(across - 0.7)
+    };
+    let mut most = 0.0_f32;
+    for (row, column) in [(0.0, 0.0), (0.5, 0.5)] {
+        let near = |v: f32, size: f32| (v / size + 0.5).rem_euclid(1.0) * size - size / 2.0;
+        let x = near(x - column * REPEAT.x, REPEAT.x).abs();
+        let y = near(y - row * REPEAT.y, REPEAT.y);
+        let edge = REPEAT.x / 4.0 * (1.0 + (wave * y).cos());
+        let slope = REPEAT.x / 4.0 * wave * (wave * y).sin();
+        let inwards = (edge - x) / slope.hypot(1.0);
+        most = most.max(cover(1.6 - inwards.abs())).max(cover(0.6 - (inwards - 5.0).abs()));
+        // The lily: a spear, a petal that curls over on each side, a band, and three short tails.
+        most = most.max(leaf(x, y - 5.0, 0.0, 42.0, 6.5));
+        let petal = vec2(x - 14.0, y + 5.0);
+        let along = (petal.angle() - PI).rem_euclid(2.0 * PI) / (PI + 1.0);
+        if along <= 1.0 {
+            let half = 0.8 + 3.0 * (PI * along.powf(0.8)).sin();
+            most = most.max(cover(half - (petal.length() - 10.5).abs()));
+        }
+        most = most.max(cover(1.6 - (y - 7.0).abs()) * cover(10.0 - x));
+        most = most.max(leaf(x, y - 10.0, PI, 20.0, 3.6)).max(leaf(x, y - 10.0, 2.3, 15.0, 2.6));
+    }
+    most
+}
+
+/// The weave as light on see-through, at twice its size so that it stays sharp on large screens.
+fn damask() -> ColorImage {
+    let size = [2 * REPEAT.x as usize, 2 * REPEAT.y as usize];
+    let pixels = (0..size[0] * size[1]).map(|i| {
+        let (x, y) = (i % size[0], i / size[0]);
+        // Threads catch the light unevenly.
+        let silk = 0.72 + 0.28 * random(x, y);
+        let strength = 255.0 * silk * thread(x as f32 / 2.0, y as f32 / 2.0);
+        Color32::from_rgba_unmultiplied(236, 186, 206, strength as u8)
+    });
+    ColorImage::new(size, pixels.collect())
 }
 
 /// A rectangle whose colour runs from `top` to `bottom`.
@@ -231,17 +289,22 @@ fn glow(painter: &Painter, rect: Rect, edge: Color32, middle: Color32) {
     blend(painter, right, [middle, edge, middle, edge]);
 }
 
-fn grain(ui: &Ui, rect: Rect) {
-    let Some(stone) = ui.data(|data| data.get_temp::<TextureHandle>(Id::unique("stone"))) else {
+/// Fills `rect` with a repeating texture. `offset` is the place in it that comes at `rect`'s corner.
+fn tile(ui: &Ui, rect: Rect, name: &str, size: egui::Vec2, offset: egui::Vec2, strength: f32) {
+    let Some(texture) = ui.data(|data| data.get_temp::<TextureHandle>(Id::unique(name))) else {
         return;
     };
-    let mut mesh = Mesh::with_texture(stone.id());
-    let uv = Rect::from_min_max(
-        (rect.min.to_vec2() / 128.0).to_pos2(),
-        (rect.max.to_vec2() / 128.0).to_pos2(),
-    );
-    mesh.add_rect_with_uv(rect, uv, Color32::WHITE);
+    let mut mesh = Mesh::with_texture(texture.id());
+    let at = |place: egui::Vec2| (place / size).to_pos2();
+    let uv = Rect::from_min_max(at(offset), at(offset + rect.size()));
+    mesh.add_rect_with_uv(rect, uv, Color32::WHITE.gamma_multiply(strength));
     ui.painter().add(mesh);
+}
+
+/// Cloth: the weave, the same to the left and right of the middle, and grain over it.
+fn cloth(ui: &Ui, rect: Rect, strength: f32) {
+    tile(ui, rect, "damask", REPEAT, vec2(-rect.width() / 2.0, 0.0), strength);
+    tile(ui, rect, "stone", vec2(128.0, 128.0), rect.min.to_vec2(), 1.0);
 }
 
 /// Wear over a convex shape. The texture is laid from `origin`, so that it moves with its element.
@@ -412,7 +475,7 @@ pub fn window_frame(ui: &Ui, window: Rect) {
         );
         glow(painter, bottom, Color32::TRANSPARENT, GOLD_LIT);
     }
-    worn_frame(painter, window, FRAME, 1.0);
+    worn_frame(painter, window, FRAME, 0.45);
     let groove = Stroke::new(1.0, Color32::BLACK);
     painter.rect_stroke(window, 0.0, groove, egui::StrokeKind::Inside);
     painter.rect_stroke(inner, 0.0, groove, egui::StrokeKind::Inside);
@@ -459,15 +522,15 @@ pub fn section(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     });
     let (rect, painter) = (shown.response.rect, ui.painter());
     let floor = Shape::rect_filled(rect, 0.0, SUNKEN);
-    let wear = worn(painter, rect.min, &corners(rect), 0.4);
+    let wear = worn(painter, rect.min, &corners(rect), 0.15);
     painter.set(below, Shape::Vec(vec![floor, wear]));
-    rim(painter, rect, RIM, Color32::from_rgb(76, 66, 50), Color32::from_rgb(28, 24, 19));
+    rim(painter, rect, RIM, Color32::from_rgb(92, 70, 72), Color32::from_rgb(32, 21, 33));
     worn_frame(painter, rect, RIM, 1.0);
     let hole = rect.shrink(RIM);
     inner_shadow(painter, hole, 12.0, 8.0, 190);
     painter.rect_stroke(rect, 0.0, Stroke::new(1.0, Color32::BLACK), egui::StrokeKind::Outside);
     // The far edge of the cut catches the light.
-    let lip = Stroke::new(1.0, Color32::from_rgb(128, 108, 74));
+    let lip = Stroke::new(1.0, Color32::from_rgb(142, 112, 84));
     painter.hline(hole.x_range(), hole.bottom(), lip);
     for (corner, right, down) in [
         (rect.left_top(), 1.0, 1.0),
@@ -549,9 +612,9 @@ pub fn title(ui: &mut Ui, lines: &[&str], color: Color32) {
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let painter = ui.painter();
     let center = rect.center();
-    let edge = Color32::from_rgb(18, 13, 11);
-    // Plain titles glow like embers, items in the colour of their rarity.
-    let glow_color = if color == TEXT { Color32::from_rgb(196, 62, 34) } else { color };
+    let edge = Color32::from_rgb(20, 10, 21);
+    // Plain titles glow like wine, items in the colour of their rarity.
+    let glow_color = if color == TEXT { Color32::from_rgb(176, 32, 62) } else { color };
     drop_shadow(painter, rect);
     painter.add(Shape::convex_polygon(pointed(rect), edge, Stroke::NONE));
     let face = rect.shrink2(vec2(15.0, 2.0));
@@ -571,7 +634,7 @@ pub fn title(ui: &mut Ui, lines: &[&str], color: Color32) {
         carved.add(Shape::line(line, Stroke::new(1.0, Color32::from_black_alpha(110))));
     }
     gloss(painter, face, 46);
-    painter.add(worn(painter, rect.min, &pointed(rect), 0.85));
+    painter.add(worn(painter, rect.min, &pointed(rect), 0.25));
 
     wire(painter, &pointed(rect), 2.6, GOLD, true);
     let inner = rect.shrink2(vec2(6.0, 4.0));
@@ -673,16 +736,16 @@ fn notched(rect: Rect, cut: f32) -> Vec<Pos2> {
     ]
 }
 
-/// The body of a button: black stone lit from below by `ember`, in a double bronze frame.
+/// The body of a button: dark enamel lit from below by `ember`, in a double bronze frame.
 fn slab(painter: &Painter, rect: Rect, ember: Color32, edge: Color32, pressed: bool) {
     const CUT: f32 = 3.0;
     let rect = rect.shrink(1.5);
     drop_shadow(painter, rect);
     for part in [vec2(CUT, 0.0), vec2(0.0, CUT)] {
-        painter.rect_filled(rect.shrink2(part), 0.0, Color32::from_rgb(9, 7, 7));
+        painter.rect_filled(rect.shrink2(part), 0.0, Color32::from_rgb(10, 6, 12));
     }
     let face = rect.shrink(CUT + 0.5);
-    let dark = Color32::from_rgb(20, 15, 14);
+    let dark = Color32::from_rgb(23, 14, 25);
     let turn = face.top() + face.height() * 0.4;
     let (upper, lower) = if pressed { (Color32::BLACK, ember) } else { (dark, dark) };
     shade(painter, face.with_max_y(turn), upper, lower.lerp_to_gamma(dark, 0.6));
@@ -693,7 +756,7 @@ fn slab(painter: &Painter, rect: Rect, ember: Color32, edge: Color32, pressed: b
     let inner = Stroke::new(1.0, edge.lerp_to_gamma(Color32::BLACK, 0.55));
     painter.rect_stroke(face, 0.0, inner, egui::StrokeKind::Outside);
     wire(painter, &notched(rect, CUT), 1.3, edge, true);
-    painter.add(worn(painter, rect.min, &corners(rect), 0.9));
+    painter.add(worn(painter, rect.min, &corners(rect), 0.5));
 }
 
 /// Tells screen readers what a hand-drawn button is.
@@ -1074,7 +1137,7 @@ pub fn main_button(ui: &mut Ui, enabled: bool, label: &str) -> Response {
     name_button(&response, enabled, label);
     let hot = enabled && (response.hovered() || response.has_focus());
     let (ember, edge, color) = match (enabled, hot) {
-        (false, _) => (Color32::from_rgb(34, 30, 27), GOLD_DIM, MUTED),
+        (false, _) => (Color32::from_rgb(38, 28, 40), GOLD_DIM, MUTED),
         (true, false) => (BLOOD, BRONZE, TEXT),
         (true, true) => (BLOOD_LIT, BRONZE_LIT, Color32::WHITE),
     };
@@ -1117,9 +1180,11 @@ pub enum Door {
 /// Returns the arch that was clicked, and the strip itself for dragging the window.
 pub fn doors(ui: &mut Ui, doors: &[(&str, Door)]) -> (Option<usize>, Response) {
     const SIZE: egui::Vec2 = vec2(74.0, 46.0);
-    let (row, strip) = ui.allocate_exact_size(vec2(ui.available_width(), SIZE.y), Sense::drag());
+    // A window without doors to others only needs a place to hold it.
+    let (doors, height) = if doors.len() > 1 { (doors, SIZE.y) } else { (&[][..], 26.0) };
+    let (row, strip) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::drag());
     let panel = ui.clip_rect().shrink(FRAME);
-    grain(ui, panel);
+    cloth(ui, panel, 0.05);
     page(ui, Rect::from_min_max(pos2(panel.left(), row.bottom()), panel.max));
     let below = Rect::from_x_y_ranges(panel.x_range(), row.bottom()..=row.bottom() + 9.0);
     shade(ui.painter(), below, Color32::from_black_alpha(150), Color32::TRANSPARENT);
@@ -1137,13 +1202,13 @@ pub fn doors(ui: &mut Ui, doors: &[(&str, Door)]) -> (Option<usize>, Response) {
         let bottom = cell.bottom() + if here { 1.2 } else { -0.8 };
         let outline = arch(Rect::from_x_y_ranges(cell.x_range().shrink(2.0), top..=bottom), 20.0);
         let (light, dark, edge, color) = match door {
-            Door::Here => (Color32::from_rgb(74, 62, 44), PAGE, GOLD_LIT, GOLD_LIT),
+            Door::Here => (Color32::from_rgb(92, 60, 88), PAGE, GOLD_LIT, GOLD_LIT),
             _ if response.hovered() => (SELECTED, RAISED, GOLD, TEXT),
             Door::Open => (SELECTED, RAISED, GOLD, TEXT),
             Door::Closed => (RAISED, SUNKEN, GOLD_DIM, MUTED),
         };
         fill(ui.painter(), &outline, light, dark);
-        ui.painter().add(worn(ui.painter(), row.min, &outline, 0.7));
+        ui.painter().add(worn(ui.painter(), row.min, &outline, 0.35));
         wire(ui.painter(), &outline, if here { 2.2 } else { 1.6 }, edge, false);
         let at = pos2(cell.center().x, cell.bottom() - 14.0);
         raised_text(ui.painter(), at, Align2::CENTER_CENTER, label, 16.5, color);
@@ -1155,24 +1220,25 @@ pub fn doors(ui: &mut Ui, doors: &[(&str, Door)]) -> (Option<usize>, Response) {
     (clicked, strip)
 }
 
-/// Lit stone, darker towards the bottom.
+/// Lit cloth, darker towards the bottom and the sides.
 pub fn page(ui: &Ui, area: Rect) {
-    shade(ui.painter(), area, PAGE, BACKGROUND);
-    grain(ui, area);
-    ui.painter().add(worn(ui.painter(), area.min, &corners(area), 0.45));
-    // A pool of light at the top, as if from a torch above the window.
-    let torch = Color32::from_rgba_unmultiplied(200, 150, 80, 26);
-    let (left, right) = area.with_max_y(area.top() + 220.0).split_left_right_at_x(area.center().x);
+    let painter = ui.painter();
+    shade(painter, area, PAGE, BACKGROUND.lerp_to_gamma(PAGE, 0.3));
+    cloth(ui, area, 0.075);
+    // A pool of light at the top, as if from a chandelier above the window.
+    let lamp = Color32::from_rgba_unmultiplied(226, 160, 120, 30);
+    let (left, right) = area.with_max_y(area.top() + 260.0).split_left_right_at_x(area.center().x);
     let clear = Color32::TRANSPARENT;
-    blend(ui.painter(), left, [clear, torch, clear, clear]);
-    blend(ui.painter(), right, [torch, clear, clear, clear]);
+    blend(painter, left, [clear, lamp, clear, clear]);
+    blend(painter, right, [lamp, clear, clear, clear]);
+    let reach = area.width() * 0.16;
+    inner_shadow(painter, area, 0.0, reach, 90);
 }
 
-/// The unlit stone around the page.
+/// The unlit cloth around the page.
 pub fn surround(ui: &Ui, area: Rect) {
     ui.painter().rect_filled(area, 0.0, BACKGROUND);
-    grain(ui, area);
-    ui.painter().add(worn(ui.painter(), area.min, &corners(area), 0.35));
+    cloth(ui, area, 0.05);
 }
 
 pub fn page_edge(ui: &Ui, from: Pos2, to: Pos2) {
@@ -1189,8 +1255,8 @@ pub fn menu_item(ui: &mut Ui, open: bool, label: &str) -> bool {
             .into_iter()
             .map(|point| pos2(rect.left() + point.y, rect.top() + point.x))
             .collect();
-        fill(ui.painter(), &outline, Color32::from_rgb(78, 65, 45), PAGE);
-        ui.painter().add(worn(ui.painter(), rect.min, &outline, 0.7));
+        fill(ui.painter(), &outline, Color32::from_rgb(92, 60, 88), PAGE);
+        ui.painter().add(worn(ui.painter(), rect.min, &outline, 0.35));
         wire(ui.painter(), &outline, 2.2, GOLD_LIT, false);
     }
     let color = match (open, response.hovered()) {
@@ -1213,11 +1279,11 @@ pub fn row(ui: &mut Ui, columns: &[(f32, RichText)]) -> Rect {
     let painter = ui.painter();
     shade(painter, rect, ROW, ROW_DARK);
     // From the list's own corner: rows differ, and keep their marks while scrolling.
-    painter.add(worn(painter, ui.min_rect().min, &corners(rect), 0.6));
+    painter.add(worn(painter, ui.min_rect().min, &corners(rect), 0.3));
     painter.hline(
         rect.x_range(),
         rect.top() + 0.5,
-        Stroke::new(1.0, Color32::from_rgb(88, 76, 57)),
+        Stroke::new(1.0, Color32::from_rgb(104, 76, 100)),
     );
     painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.5, Color32::BLACK));
     row_text(ui, rect, columns);
@@ -1261,6 +1327,17 @@ mod tests {
         assert_eq!(height(&[0.0, 50.0, 300.0]), 20.0);
         assert_eq!(height(&[0.0, -50.0]), -20.0);
         assert!((height(&[0.0, 1.0]) - 2.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_weave_repeats_without_a_seam() {
+        for (x, y) in [(0.0, 3.0), (17.0, 0.0), (30.5, 77.0), (51.0, 140.0)] {
+            let here = thread(x, y);
+            for (right, down) in [(1.0, 0.0), (0.0, 1.0), (0.5, 0.5)] {
+                let there = thread(x + right * REPEAT.x, y + down * REPEAT.y);
+                assert!((here - there).abs() < 0.01, "{x} {y}: {here} {there}");
+            }
+        }
     }
 
     #[test]
