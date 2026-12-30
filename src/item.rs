@@ -278,7 +278,7 @@ fn leading_number(text: &str) -> Option<u32> {
 /// `None` when the text is not a copied item.
 pub fn parse(text: &str, db: &Db) -> Option<Item> {
     let text = text
-        .replace('\r', "")
+        .replace(['\r', '\u{200b}'], "")
         .replace("You cannot use this item. Its stats will be ignored\n--------\n", "");
     let mut item = Item::default();
     let mut class = "";
@@ -482,6 +482,7 @@ pub(crate) mod tests {
             stat("implicit.boss", "Empowers the Map Boss of a Map \n# use remaining"),
             stat("explicit.gold", "#% increased Gold found in Map (Gold Piles)"),
             stat("explicit.fire", "#% to Fire Resistance"),
+            stat("explicit.logbooks", "#% increased Quantity of Expedition Logbooks dropped by Runic Monsters in Map"),
             stat("fractured.fire", "#% to Fire Resistance"),
             stat("implicit.fire", "#% to Fire Resistance"),
             stat("explicit.phys", "#% increased Physical Damage"),
@@ -503,6 +504,17 @@ pub(crate) mod tests {
             { "type": "Ruby Ring" }, { "type": "Divine Orb" },
         ]}]});
         Db::new(&stats, &items)
+    }
+
+    /// The game writes an invisible character into some mods.
+    #[test]
+    fn reads_a_mod_with_an_invisible_character() {
+        let text = "Item Class: Tablet\nRarity: Rare\nMythical Secrets\nExpedition Tablet\n--------\nItem Level: 70\n--------\n\
+            { Suffix Modifier \"of Knowledge\" (Tier: 1) }\n\
+            23(15-25)% increased Quantity of \u{200b}Expedition Logbooks dropped by Runic Monsters in Map";
+        let item = parse(text, &db()).unwrap();
+        assert_eq!(item.mods[0].ids, ["explicit.logbooks"]);
+        assert!(!item.mods[0].text.contains('\u{200b}'));
     }
 
     #[test]

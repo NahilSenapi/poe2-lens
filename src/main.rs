@@ -26,7 +26,7 @@ use maps::Maps;
 use market::Market;
 use overlay::Window;
 use pictures::Pictures;
-use screen::Picture;
+use screen::{Picture, Word};
 use session::{Gain, Session, Summary};
 use settings::{Controller, Hotkey, Pad, Settings, Side};
 use stash::{Stack, Tracker};
@@ -213,7 +213,7 @@ enum Update {
 const LISTINGS: usize = 5;
 /// Of the price window while it lists what a ritual window offers.
 const LIST_WIDTH: f32 = 300.0;
-const NOTHING_TO_PRICE: &str = "The mouse is not on an item, and no ritual window is open. Items on the ground must be picked up first.";
+const NOTHING_TO_PRICE: &str = "The mouse is not on an item, and no ritual window or expedition reward list is open. Items on the ground must be picked up first.";
 const GUESSED: &str = "~ Several maps were run between two readings, so this is divided by time.";
 
 /// The dashboard's pages, as listed in its menu.
@@ -570,7 +570,7 @@ impl App {
                         self.reading = true;
                         let (number, league) = (self.search_number, self.league.clone());
                         let _ = self.requests.send(Request::Ritual { number, league, picture });
-                        "Looking for a ritual window...".to_owned()
+                        "Looking for a ritual window or expedition rewards...".to_owned()
                     }
                 });
             }
@@ -664,6 +664,9 @@ impl App {
     fn label(&self) {
         let Some(ritual) = &self.ritual else { return };
         let scan::Grid { left, top, cell } = ritual.grid;
+        if cell == 0.0 {
+            return;
+        }
         let pixels = |area: egui::Rect| RECT {
             left: area.left().round() as i32,
             top: area.top().round() as i32,
@@ -987,7 +990,7 @@ impl App {
                     }
                     ui.label(format!("In game, hover an item and press {check}."));
                     ui.label(
-                        "With the mouse off items, the same keys price an open ritual window.",
+                        "With the mouse off items, the same keys price an open ritual window or the rewards of an expedition.",
                     );
                     if stash::ON {
                         ui.label(format!("For a stash tab, press {read}."));
@@ -2865,7 +2868,7 @@ fn read_ritual(
     let open = scan::ritual_title(&words, picture.height).is_some();
     log!("text recognition: {} words, ritual window: {open}", words.len());
     if !open {
-        return Ok(None);
+        return read_rewards(client, league, &words);
     }
     // Omens and currency can do without them.
     let (uniques, prices) = match client.uniques(league) {
@@ -2901,6 +2904,30 @@ fn read_ritual(
         goods.push(Good { stack, others: stacks, dearer: tiers, at, size, copied: None });
     }
     Ok(Some(Ritual { grid, goods, unknown }))
+}
+
+/// Prices what an expedition gives for its runes. It has no squares to put the prices on.
+fn read_rewards(
+    client: &mut trade::Client,
+    league: &str,
+    words: &[Word],
+) -> anyhow::Result<Option<Ritual>> {
+    let known = client.exchange_prices(league)?.keys().map(String::as_str);
+    let rewards = scan::rewards(words, known);
+    log!("expedition: {} rewards", rewards.len());
+    if rewards.is_empty() {
+        return Ok(None);
+    }
+    let good = |(row, stack)| Good {
+        stack,
+        others: Vec::new(),
+        dearer: false,
+        at: (0, row),
+        size: (1, 1),
+        copied: None,
+    };
+    let goods = priced(client, league, rewards)?.into_iter().enumerate().map(good).collect();
+    Ok(Some(Ritual { goods, ..Default::default() }))
 }
 
 /// What the price window lists, or says instead.

@@ -41,6 +41,8 @@ const RITUAL_CELL: f32 = 35.2 / 720.0;
 
 /// Two icons this similar in grey are one drawing in two colours.
 const ALIKE: f32 = 0.83;
+/// Of such icons, those that score this much less than the best one can still be it.
+const CLOSE: f32 = 0.04;
 /// Equipment that fits a unique's picture worse than this is something else.
 const SAME: f32 = 0.8;
 /// Below this much colour, in percent of its light, a picture is grey.
@@ -425,8 +427,9 @@ fn unique<'a>(
     let best = most(&scores);
     let alike = |a: &Icon, b: &Icon| dull && dot(&a.grey, &b.grey) >= ALIKE;
     let found = likely(icons.iter().copied(), scores.iter().copied(), 0.02, alike);
-    let others =
-        icons.iter().zip(&scores).filter(|(a, _)| !found.iter().any(|b| std::ptr::eq(**a, *b)));
+    let others = icons.iter().zip(&scores).filter(|(a, _)| {
+        !found.iter().any(|b| std::ptr::eq(**a, *b)) && !found.first().is_some_and(|b| alike(b, a))
+    });
     let next = others.map(|(_, score)| *score).fold(-1.0, f32::max);
     // `likely` left out what scores less than 0.7.
     (!found.is_empty() && (best >= SAME || best - next >= AHEAD)).then_some((best, found))
@@ -436,6 +439,30 @@ fn unique<'a>(
 fn is_dark(picture: &Picture, x: f32, y: f32, size: f32) -> bool {
     let inside = picture.cut(x + size * 0.2, y + size * 0.2, size * 0.6, size * 0.6, 12, 12);
     inside.pixels.iter().all(|[b, g, r, _]| *b.max(g).max(r) < 70)
+}
+
+/// What an expedition gives for its runes: lines such as "3x Exalted Orb", with nothing beside them.
+/// Its title is in a handwriting that Windows cannot read, so only the lines tell what it is.
+pub fn rewards<'a>(words: &[Word], known: impl Iterator<Item = &'a str>) -> Vec<(String, u32)> {
+    // Windows mixes up letters that look alike.
+    let plain = |text: &str| -> String {
+        let letters = text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase);
+        letters.map(|c| if matches!(c, 'i' | '1') { 'l' } else { c }).collect()
+    };
+    let known: HashMap<String, &str> = known.map(|name| (plain(name), name)).collect();
+    let follows = |a: &Word, b: &Word| {
+        let gap = b.x - (a.x + a.width);
+        let below = (b.y + b.height / 2.0) - (a.y + a.height / 2.0);
+        below.abs() < 0.6 * a.height && (-0.5 * a.height..2.0 * a.height).contains(&gap)
+    };
+    let lines = words.chunk_by(follows);
+    let read = |line: &[Word]| {
+        let (count, name) = line.split_first()?;
+        let count = count.text.strip_suffix(['x', 'X'])?.replace(['I', 'l', '|'], "1");
+        let name: String = name.iter().map(|word| plain(&word.text)).collect();
+        Some((known.get(&name)?.to_string(), count.parse().ok()?))
+    };
+    lines.filter_map(read).collect()
 }
 
 /// Windows may take part of the frame for a full stop.
@@ -528,9 +555,12 @@ fn likely<'a>(
     let mut ranked: Vec<_> = icons.zip(scores).collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
     let Some(&(first, best)) = ranked.first() else { return Vec::new() };
-    let (found, others): (Vec<_>, Vec<_>) =
-        ranked.into_iter().partition(|(icon, score)| best - score < margin || alike(first, icon));
-    let lead = best - others.first().map_or(-1.0, |(_, score)| *score);
+    let (found, others): (Vec<_>, Vec<_>) = ranked.into_iter().partition(|(icon, score)| {
+        best - score < margin || (best - score < CLOSE && alike(first, icon))
+    });
+    // Its own family does not make it doubtful that it is one of them.
+    let next = others.iter().find(|(icon, _)| !alike(first, icon));
+    let lead = best - next.map_or(-1.0, |(_, score)| *score);
     if best < 0.8 && (best < 0.7 || lead < 0.15) {
         return Vec::new();
     }
@@ -793,6 +823,41 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_rewards_of_an_expedition() {
+        let word = |text: &str, x: f32, y: f32| Word {
+            text: text.into(),
+            x,
+            y,
+            width: 11.0 * text.len() as f32,
+            height: 23.0,
+        };
+        // As Windows read them in the game: a 1 as I, an l as I.
+        let words = [
+            word("Ruwes", 303.0, 120.0),
+            word("IX", 625.0, 186.0),
+            word("Swift", 658.0, 181.0),
+            word("AIloy", 732.0, 181.0),
+            word("3x", 611.0, 256.0),
+            word("Exalted", 649.0, 251.0),
+            word("Orb", 748.0, 251.0),
+            // Someone in the chat.
+            word("Name:", 60.0, 400.0),
+            word("5x", 125.0, 400.0),
+            word("Exalted", 152.0, 400.0),
+            word("Orb", 240.0, 400.0),
+            word("2x", 60.0, 450.0),
+            word("Exalted", 90.0, 450.0),
+            word("Orb", 178.0, 450.0),
+            word("please", 220.0, 450.0),
+            word("4x", 60.0, 500.0),
+            word("Unknown", 90.0, 500.0),
+        ];
+        let known = ["Swift Alloy", "Exalted Orb", "Orb of Alchemy"];
+        let found = rewards(&words, known.into_iter());
+        assert_eq!(found, [("Swift Alloy".to_owned(), 1), ("Exalted Orb".to_owned(), 3)]);
+    }
+
+    #[test]
     fn tells_the_ritual_title_from_other_words() {
         let word =
             |text: &str, x, y, width, height| Word { text: text.into(), x, y, width, height };
@@ -909,6 +974,26 @@ mod tests {
         let names: Vec<_> = found.items.iter().map(|i| (&*i.icons[0].names[0], i.at)).collect();
         assert_eq!(names, [("helmet", (0, 0))]);
         assert_eq!(found.unknown, 0);
+    }
+
+    /// Most of a family still differ enough in light and shade to be told apart without colour.
+    #[test]
+    fn names_only_the_grey_omen_that_fits_best() {
+        let light = |i: usize, seed: usize| ((i / 64 / 8) * 8 + i % 64 / 8 + 1) * seed * 7919 % 200;
+        // The same drawing with a part of it changed.
+        let art = |seed: usize| -> Vec<[u8; 4]> {
+            let light = |i: usize| light(i, if i % 64 < 20 { seed } else { 3 }) as u8;
+            (0..64 * 64).map(|i| [light(i), light(i), light(i), 255]).collect()
+        };
+        let icons = [("first", 3), ("second", 11)]
+            .map(|(name, seed)| Icon::new(vec![name.into()], &art(seed), 64, 64));
+        assert!(dot(&icons[0].grey, &icons[1].grey) >= ALIKE);
+        let mut picture = blank(64, 64);
+        for (pixel, [r, g, b, _]) in picture.pixels.iter_mut().zip(art(11)) {
+            *pixel = [b, g, r, 0];
+        }
+        let found = identify(&picture, 0.0, 0.0, 64.0, &icons.iter().collect::<Vec<_>>(), 0.01);
+        assert_eq!(found.iter().map(|icon| &*icon.names[0]).collect::<Vec<_>>(), ["second"]);
     }
 
     /// Omens come in families: one drawing in several colours. What the player cannot afford is

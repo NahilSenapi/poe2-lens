@@ -18,7 +18,7 @@ To update, quit the app and start the new file. Your settings and history stay.
 
 | Press, in the game | What happens |
 |---|---|
-| Ctrl+Alt+F | Price of the item under the mouse. With the mouse off items, prices on the omens, currency and unique items in an open ritual window. Hover other equipment there and press it again to add its price |
+| Ctrl+Alt+F | Price of the item under the mouse. With the mouse off items, prices on the omens, currency and unique items in an open ritual window. Hover other equipment there and press it again to add its price. It also lists the prices of an expedition's rewards (Runeshape Combinations) |
 | Click on the game | Closes the price window |
 | Ctrl+Shift+D | Reads the screen once: gold (with the inventory open) and XP bar |
 | Hold View + left stick | Price check with a controller |

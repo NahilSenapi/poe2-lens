@@ -9,6 +9,12 @@ This project uses [Semantic Versioning](https://semver.org): MAJOR.MINOR.PATCH.
 While the version is 0.x, a MINOR release may also break things.
 The version number lives in `Cargo.toml`. Add an entry here for each one; `release.ps1` checks for it.
 
+## 0.9.0 (2026-12-31)
+
+- The price-check key also prices the rewards of an expedition (Runeshape Combinations): a small window lists them from the highest to the lowest
+- Fixed: grey omens in the ritual window often showed the price of a much dearer omen. Now the one that fits best is named, and "?" is only for those that really look the same
+- Fixed: a mod in which the game hides an invisible character, such as the one for Expedition Logbooks on tablets, was left out of the search
+
 ## 0.8.0 (2026-12-30)
 
 - Market page on the dashboard: the divine to exalted rate, your favourite items, what rose and fell most in 7 days, and a search over everything on the currency exchange
