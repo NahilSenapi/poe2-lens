@@ -24,7 +24,7 @@ PoE2 Lens, a Path of Exile 2 overlay in Rust: fast, clean, responsive, and light
 - The docs do not mention gold for characters.
 - Overlay rules: read the screen or clipboard at most once per key press, and tell the user what is done with it. Macros do one action per key press.
 - The trade site's API is **not** in these docs, and the docs say undocumented endpoints are off limits under the Terms of Use. Other price checkers use it too, but it is a known risk.
-- poe.ninja asks desktop apps to go through their own server and to send contact details. The app's User-Agent holds a link to the GitHub project (approved by the owner). It still asks poe.ninja directly, so talk to them before a wide release.
+- poe.ninja asks desktop apps to go through their own server and to send contact details. The app's User-Agent holds a link to the GitHub project (approved by the owner). It still asks poe.ninja directly, so ask them about it.
 
 ## Decisions
 
@@ -90,8 +90,8 @@ The official API offers none of this for PoE 2 (see above), so Ctrl+Shift+D take
 
 ## Sharing and logs
 
-- GitHub: `NahilSenapi/poe2-lens`, private, for friends the owner invites. Releases there hold the exe and `licences.txt`.
-- **Update check** asks GitHub for the latest release without a login. GitHub answers 404 while the project is private, and the app then says so. It works once the project is public. Never put a token in the exe. Releases marked as pre-release are not found.
+- GitHub: `NahilSenapi/poe2-lens`, public since 2026-12-30. Releases there hold the exe and `licences.txt`, which `licences.ps1` builds from the libraries in the exe; it stops if one has no licence text.
+- **Update check** asks GitHub for the latest release without a login. It needs the project to be public: GitHub answers 404 for a private one, and the app then says so. Never put a token in the exe. Releases marked as pre-release are not found.
 - **Log:** `%APPDATA%\poe2-lens\logs\poe2-lens.log`, up to 4 MB, plus one older file. Written by `src/log.rs`; crashes are caught there too, with module and offset for those outside Rust.
 - **Never log:** character names, the Windows user name (the profile path is replaced), or copied text that is not an item (its length only). The About page and README promise this, so change them together.
 - **Source paths** in the exe held the Windows user name. `release.ps1` removes it, a plain `cargo build` does not: only share exes made by the script.

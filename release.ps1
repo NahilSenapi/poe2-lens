@@ -28,7 +28,7 @@ if ($Target -eq 'staging') {
         if ($text -match $name) { throw 'The exe still holds the Windows user name' }
     }
     [IO.File]::WriteAllBytes("$PWD/staging/$exe", $latin1.GetBytes($text))
-    Get-ChildItem assets/*OFL.txt, assets/*LICENSE.txt | ForEach-Object { "==== $($_.BaseName) ===="; Get-Content $_; '' } | Set-Content staging/licences.txt
+    ./licences.ps1 staging/licences.txt
 } else {
     if (-not (Test-Path "staging/$exe")) { throw "staging/$exe is missing. Run ./release.ps1 staging first." }
     if (Test-Path "production/$exe") { throw "$version is already in production. Raise the version in Cargo.toml." }

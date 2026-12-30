@@ -6,7 +6,7 @@ This is an early test version. It has not been tried in the real game yet, so ex
 
 ## Install
 
-1. Download `poe2-lens-<version>.exe` from [Releases](https://github.com/NahilSenapi/poe2-lens/releases/latest). You need to be signed in to GitHub with an account that was invited.
+1. Download `poe2-lens-<version>.exe` from [Releases](https://github.com/NahilSenapi/poe2-lens/releases/latest).
 2. Put it in any folder and start it. There is no installer.
 3. Windows may say it protected your PC, because the file is not signed. If you got it from the page above, choose **More info**, then **Run anyway**.
 
@@ -31,12 +31,14 @@ On first start, pick your league at the top left and your character in the Sessi
 ## Send a log
 
 1. Open the app, go to **About** and choose **Open the log folder**.
-2. Send `poe2-lens.log`, and `poe2-lens.old.log` if there is one, to the person who invited you.
+2. Send `poe2-lens.log`, and `poe2-lens.old.log` if there is one, to the person who gave you the app.
 3. Say about what time it went wrong, what you did, and what you expected. A screenshot helps a lot.
 
 If the app does not start, the folder is `%APPDATA%\poe2-lens\logs`. Paste that into the address bar of File Explorer.
 
 **In the log:** what the app did and when, errors and crashes, items you priced, what it read from the screen, your settings, and your Windows version, processor, graphics card and monitors.
+
+Send the log privately rather than posting it in public.
 
 **Not in the log:** chat, character names, your Windows user name, and anything else you copied (only its length). The app never sends the log by itself.
 
