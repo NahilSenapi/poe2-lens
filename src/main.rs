@@ -133,6 +133,16 @@ impl Good {
         short_price(self.stack.value()).replace("Under ", "<") + sure
     }
 
+    /// Fits the list, where most items are omens.
+    fn short_name(&self) -> String {
+        let name = &self.stack.name;
+        let name = name.strip_prefix("Omen of ").unwrap_or(name);
+        match self.stack.count {
+            1 => name.to_owned(),
+            count => format!("{count}x {name}"),
+        }
+    }
+
     fn covers(&self, (column, row): (usize, usize)) -> bool {
         (self.at.0..self.at.0 + self.size.0).contains(&column)
             && (self.at.1..self.at.1 + self.size.1).contains(&row)
@@ -1061,14 +1071,15 @@ impl App {
                 Some(_) => theme::bold(good.price(), 15.0),
                 None => RichText::new(good.price()).color(theme::MUTED),
             };
-            let name = match good.stack.count {
-                1 => good.stack.name.clone(),
-                count => format!("{count}x {}", good.stack.name),
-            };
+            let name = good.short_name();
             let row = theme::row(ui, &[(0.0, name.as_str().into()), (0.7, price)]);
+            // Longer names are cut off.
+            if good.others.is_empty() && name.chars().count() <= 24 {
+                continue;
+            }
             let hover = ui.interact(row, ui.scope_id().with(good.at), egui::Sense::hover());
             hover.on_hover_ui(|ui| {
-                ui.label(name);
+                ui.label(&good.stack.name);
                 for other in &good.others {
                     ui.label(format!("or {}: {}", other.name, short_price(other.value())));
                 }
@@ -3512,6 +3523,9 @@ mod tests {
         };
         let omen = Good { others: vec![stack("cheap", 0.05, 1)], ..good("dear", 8.5, (1, 2)) };
         assert_eq!(omen.price(), "8.50 div?");
+        let named = |name, count| Good { stack: stack(name, 1.0, count), ..good("", 0.0, (0, 0)) };
+        assert_eq!(named("Omen of Catalysing Exaltation", 1).short_name(), "Catalysing Exaltation");
+        assert_eq!(named("Chaos Orb", 3).short_name(), "3x Chaos Orb");
         assert_eq!(Good { dearer: true, ..good("orb", 0.01, (0, 0)) }.price(), "3.50 ex+");
         assert_eq!(
             Good { stack: stack("orb", 0.01, 3), ..good("", 0.0, (0, 0)) }.price(),
