@@ -179,6 +179,8 @@ pub fn by_day<'a>(
 pub struct Session {
     log: PathBuf,
     offset: u64,
+    /// The game's own id of the area the player is in, towns included.
+    pub area: Option<String>,
     /// Newest last.
     runs: Vec<Run>,
     /// Index of the run the player is in, and the log time they entered.
@@ -206,6 +208,7 @@ impl Session {
         let mut session = Self {
             log,
             offset,
+            area: None,
             runs: Vec::new(),
             current: None,
             started: Instant::now(),
@@ -370,6 +373,7 @@ impl Session {
         // The game started again. How long the player stayed before it last closed is not known.
         if line.ends_with("***** LOG FILE OPENING *****") {
             self.current = None;
+            self.area = None;
             return;
         }
         // "2025/09/11 18:24:17 167845515 2caa1afc [DEBUG Client 438888] Generating level 16 ..."
@@ -382,6 +386,7 @@ impl Session {
             let level = parts.next().and_then(|l| l.parse().ok()).unwrap_or(0);
             let area = parts.nth(1).unwrap_or_default().trim_matches('"');
             let seed = parts.next_back().unwrap_or_default();
+            self.area = Some(area.to_owned());
             if area.ends_with("_town") || area.starts_with("Hideout") {
                 return;
             }
@@ -406,7 +411,10 @@ impl Session {
             match name.trim_end().trim_end_matches(']') {
                 "(null)" => {}
                 // The login screen.
-                "(unknown)" => self.leave(time),
+                "(unknown)" => {
+                    self.leave(time);
+                    self.area = None;
+                }
                 name => {
                     if let Some((index, _)) = self.current {
                         self.runs[index].name = name.to_owned();

@@ -1,6 +1,6 @@
 # PoE2 Lens
 
-An overlay for Path of Exile 2 on Windows: price checks, ritual window prices, and a tracker for time in map, XP and gold per hour.
+An overlay for Path of Exile 2 on Windows: price checks, ritual window prices, a tracker for time in map, XP and gold per hour, and a leveling guide.
 
 This is an early test version. It has only been tried briefly in the real game, so expect things to go wrong, and please send your log when they do.
 
@@ -28,6 +28,8 @@ On PlayStation controllers, View is the Create or Share button and LB is L1. Hot
 
 **Gold and XP of each map:** on the Session page, turn on **Track gold and XP of each map by itself**. Each time you press your inventory key, the app takes one picture of the game, reads your gold and XP, and throws the picture away. Open your inventory once per map, before you leave it, for exact numbers. Not available with a controller yet; use the shortcut above.
 
+**Leveling guide:** in the campaign, a small window shows what to do in the zone you are in, and turns when you enter another. It knows the zone from the game's log file. Back and Next correct it. Drag it anywhere, or turn it off under Settings. It keeps one place for all your characters, and starts over when one enters the first zone.
+
 On first start, pick your league at the top left and your character in the Session page. XP per hour needs the character.
 
 ## Send a log
@@ -49,6 +51,7 @@ Send the log privately rather than posting it in public.
 - Does Ctrl+D show a price, for different kinds of items?
 - Are gold, XP and ritual items read correctly, at your resolution?
 - Does the time in map start and stop when it should?
+- Does the leveling guide turn to the right zone, and are its steps right?
 - Controllers: none have been tried yet.
 
 ## What it does and does not do

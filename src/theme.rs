@@ -19,7 +19,7 @@ const ROW_DARK: Color32 = Color32::from_rgb(20, 18, 16);
 const RAISED: Color32 = Color32::from_rgb(46, 39, 30);
 const SELECTED: Color32 = Color32::from_rgb(70, 57, 37);
 const GOLD: Color32 = Color32::from_rgb(170, 138, 80);
-const GOLD_LIT: Color32 = Color32::from_rgb(236, 210, 150);
+pub const GOLD_LIT: Color32 = Color32::from_rgb(236, 210, 150);
 const GOLD_DIM: Color32 = Color32::from_rgb(82, 64, 37);
 const GOLD_DARK: Color32 = Color32::from_rgb(38, 28, 15);
 /// Where light hits polished metal.

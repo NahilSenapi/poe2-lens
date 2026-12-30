@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod castles;
+mod guide;
 mod item;
 #[macro_use]
 mod log;
@@ -115,11 +116,12 @@ enum Update {
 }
 
 /// The dashboard's pages, as listed in its menu.
-const PAGES: [(Tab, &str); 7] = [
+const PAGES: [(Tab, &str); 8] = [
     (Tab::Home, "Home"),
     (Tab::Price, "Price check"),
     (Tab::Stash, "Stash"),
     (Tab::Session, "Session"),
+    (Tab::Guide, "Leveling guide"),
     (Tab::League, "League"),
     (Tab::Settings, "Settings"),
     (Tab::About, "About"),
@@ -140,6 +142,7 @@ enum Tab {
     Price,
     Stash,
     Session,
+    Guide,
     League,
     Settings,
     About,
@@ -151,6 +154,7 @@ impl Tab {
             Window::Price => Self::Price,
             Window::Stash => Self::Stash,
             Window::Session | Window::Tracker => Self::Session,
+            Window::Guide => Self::Guide,
             Window::League => Self::League,
         }
     }
@@ -163,6 +167,7 @@ struct App {
     /// The dashboard's page.
     tab: Tab,
     session: Option<Session>,
+    guide: guide::Guide,
     settings: Settings,
     autostart: bool,
     start_hidden: bool,
@@ -295,6 +300,7 @@ impl App {
             hotkeys,
             tab: Tab::Home,
             session: None,
+            guide: guide::Guide::load(),
             settings,
             autostart,
             start_hidden: std::env::args().any(|arg| arg == overlay::HIDDEN),
@@ -352,6 +358,7 @@ impl App {
                 self.session = None;
                 self.tab = Tab::Home;
             }
+            Event::Overlay(overlay::Event::Zone { dashboard }) => self.follow(dashboard),
             Event::Overlay(overlay::Event::Controller(controller)) => self.controller = controller,
             Event::Overlay(overlay::Event::Scroll { dashboard: true, by }) => {
                 self.scroll[Window::ALL.len()] += by;
@@ -428,6 +435,38 @@ impl App {
                     self.castles = Some(castles);
                 }
             }
+        }
+    }
+
+    /// Brings the guide to the zone the player is in, and shows it only in the campaign.
+    fn follow(&mut self, dashboard: bool) {
+        let Some(session) = &mut self.session else { return };
+        // The Session tab shows the error if the log cannot be read.
+        let _ = session.update();
+        let area = session.area.as_deref().filter(|area| guide::in_campaign(area));
+        let wanted = area.is_some();
+        if let Some(area) = area
+            && self.guide.enter(area)
+        {
+            log!("guide: {area}, {}", self.guide.stop().name);
+            if dashboard {
+                self.tab = Tab::Guide;
+            }
+            self.save_guide();
+        }
+        if !dashboard && wanted != self.hotkeys.is_open(Window::Guide) {
+            if wanted {
+                self.hotkeys.show(Window::Guide, None);
+            } else {
+                self.hotkeys.hide(Window::Guide);
+            }
+        }
+    }
+
+    fn save_guide(&mut self) {
+        if let Err(error) = self.guide.save() {
+            log!("cannot save the place in the guide: {error:#}");
+            self.status = Some(format!("Cannot save the place in the guide: {error:#}"));
         }
     }
 
@@ -1247,6 +1286,77 @@ impl App {
         ui.ctx().request_repaint_after(Duration::from_secs(1));
     }
 
+    /// The small window with what to do in this zone.
+    fn guide(&mut self, ui: &mut egui::Ui) {
+        let area = ui.max_rect();
+        let handle = ui.interact(area, ui.scope_id().with("move"), egui::Sense::drag());
+        self.drag(Window::Guide, &handle);
+        theme::page(ui, ui.clip_rect());
+        let mut close = false;
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                close = theme::close(ui).on_hover_text("Turn off in Settings too").clicked();
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let name = theme::heading(&self.guide.stop().name, 20.0);
+                    ui.add(egui::Label::new(name).truncate());
+                });
+            });
+        });
+        self.guide_place(ui);
+        let by = std::mem::take(&mut self.scroll[Window::Guide as usize]);
+        // Each stop starts at its top.
+        let area = egui::ScrollArea::vertical().id_salt(std::ptr::from_ref(self.guide.stop()));
+        area.auto_shrink(false).show(ui, |ui| {
+            scroll_by(ui, by);
+            guide_steps(ui, self.guide.stop());
+        });
+        if close {
+            self.settings.guide = false;
+            self.save_settings();
+        }
+    }
+
+    /// Act and level, and buttons to go through the guide by hand.
+    fn guide_place(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let stop = self.guide.stop();
+            let mut place = format!("Act {}", stop.act);
+            if !stop.level.is_empty() {
+                place += &format!(", level {}", stop.level);
+            }
+            if stop.waypoint {
+                place += ", waypoint";
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                for (label, next) in [("Next", true), ("Back", false)] {
+                    if theme::key(ui, label).clicked() {
+                        self.guide.turn(next);
+                        self.save_guide();
+                    }
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let place = RichText::new(place).color(theme::MUTED);
+                    ui.add(egui::Label::new(place).truncate());
+                });
+            });
+        });
+        ui.add_space(4.0);
+    }
+
+    fn guide_tab(&mut self, ui: &mut egui::Ui) {
+        theme::title(ui, &[&self.guide.stop().name], theme::TEXT);
+        theme::section(ui, |ui| {
+            self.guide_place(ui);
+            guide_steps(ui, self.guide.stop());
+        });
+        let text = if self.settings.guide {
+            "Turns to the zone you enter, as the game's own log file names it. Back and Next correct it."
+        } else {
+            "Turn the guide on in Settings to have it follow you through the zones."
+        };
+        ui.colored_label(theme::MUTED, text);
+    }
+
     /// The newest `count`.
     fn past_sessions(&self, ui: &mut egui::Ui, count: usize) {
         let current = self.session.as_ref().map(|s| s.summary(overlay::ticks()).started);
@@ -1363,6 +1473,11 @@ impl App {
                 settings.tracker = !settings.tracker;
                 changed = true;
             }
+            if theme::gem_toggle(ui, settings.guide, "Leveling guide in the zones of the campaign")
+            {
+                settings.guide = !settings.guide;
+                changed = true;
+            }
             let label = "Second monitor: show everything in the dashboard there";
             if theme::gem_toggle(ui, settings.second_screen, label) {
                 settings.second_screen = !settings.second_screen;
@@ -1471,7 +1586,7 @@ impl App {
             ui.label("Credits");
             ui.colored_label(
                 theme::MUTED,
-                "Prices from poe.ninja and the official trade site. Stash layout from saxe78/poe2pricer, digits from exalteye-poe2/exalt-eye and nokranger/poe-price-check (MIT). Alegreya fonts by Juan Pablo del Peral (Open Font License).",
+                "Prices from poe.ninja and the official trade site. Stash layout from saxe78/poe2pricer, digits from exalteye-poe2/exalt-eye and nokranger/poe-price-check, leveling guide from domistae/poe2-leveling with zone ids from Lailloken/Exile-UI (all MIT). Alegreya fonts by Juan Pablo del Peral (Open Font License).",
             );
             // Grinding Gear Games asks for this sentence.
             ui.colored_label(theme::MUTED, NOT_AFFILIATED);
@@ -1491,15 +1606,13 @@ impl App {
         let hints = if controller.is_some() { 32.0 } else { 0.0 };
         let area = egui::ScrollArea::vertical().id_salt(tab as u8).auto_shrink(false);
         area.max_height(ui.available_height() - hints).show(ui, |ui| {
-            if by != 0.0 {
-                let how = egui::style::ScrollAnimation::none();
-                ui.scroll_with_delta_animation(vec2(0.0, -by), how);
-            }
+            scroll_by(ui, by);
             match tab {
                 Tab::Home => self.home_tab(ui),
                 Tab::Price => self.price_tab(ui),
                 Tab::Stash => self.stash_tab(ui),
                 Tab::Session => self.session_tab(ui, if dashboard { usize::MAX } else { 10 }),
+                Tab::Guide => self.guide_tab(ui),
                 Tab::League => self.league_tab(ui, dashboard),
                 Tab::Settings => self.settings_tab(ui),
                 Tab::About => self.about_tab(ui),
@@ -1534,17 +1647,18 @@ impl App {
 
     /// One of the windows over the game.
     fn window(&mut self, ui: &mut egui::Ui, window: Window) {
-        let frame = Frame::new().fill(theme::BACKGROUND).inner_margin(egui::Margin::symmetric(
-            18,
-            if window == Window::Tracker { 9 } else { 12 },
-        ));
+        let frame = Frame::new()
+            .fill(theme::BACKGROUND)
+            .inner_margin(egui::Margin::symmetric(18, if window.stays() { 9 } else { 12 }));
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
-            if window == Window::Tracker {
-                self.tracker(ui);
-            } else {
-                self.strip(ui, window);
-                ui.add_space(8.0);
-                self.page(ui, Tab::of(window), Some(window));
+            match window {
+                Window::Tracker => self.tracker(ui),
+                Window::Guide => self.guide(ui),
+                _ => {
+                    self.strip(ui, window);
+                    ui.add_space(8.0);
+                    self.page(ui, Tab::of(window), Some(window));
+                }
             }
             theme::window_frame(ui, ui.clip_rect());
         });
@@ -2000,7 +2114,7 @@ fn log_event(event: &Event) {
                 Overlay::Controller(controller) => format!("controller: {controller:?}"),
                 Overlay::Taken(hotkey) => format!("another app has {}", hotkey.label()),
                 // Too many to be of use.
-                Overlay::Scroll { .. } | Overlay::Page { .. } => return,
+                Overlay::Scroll { .. } | Overlay::Page { .. } | Overlay::Zone { .. } => return,
             },
         }
     );
@@ -2284,6 +2398,49 @@ fn track_choice(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
     before != (settings.track, settings.inventory)
 }
 
+/// Scrolls this many points down.
+fn scroll_by(ui: &egui::Ui, by: f32) {
+    if by != 0.0 {
+        ui.scroll_with_delta_animation(vec2(0.0, -by), egui::style::ScrollAnimation::none());
+    }
+}
+
+fn guide_steps(ui: &mut egui::Ui, stop: &guide::Stop) {
+    let line = |ui: &mut egui::Ui, parts: &[(&str, Color32)]| {
+        let mut job = egui::text::LayoutJob::default();
+        for (text, color) in parts {
+            for (i, part) in text.split('*').enumerate() {
+                let text = if i % 2 == 0 { RichText::new(part) } else { theme::bold(part, 16.0) };
+                let font = egui::FontSelection::Default;
+                text.color(*color).append_to(&mut job, ui.style(), font, Align::Center);
+            }
+        }
+        ui.horizontal_top(|ui| {
+            ui.colored_label(theme::GOLD_LIT, "•");
+            ui.add(egui::Label::new(job).wrap());
+        });
+    };
+    for step in &stop.steps {
+        // Spaces alone would wrap onto a line of their own.
+        let gap = if step.reward.is_empty() { "" } else { "  " };
+        let reward = format!("{gap}{}", step.reward);
+        let optional = if step.optional { "Optional: " } else { "" };
+        line(
+            ui,
+            &[(optional, theme::MUTED), (&step.text, theme::TEXT), (&reward, theme::GOLD_LIT)],
+        );
+    }
+    if !stop.tips.is_empty() {
+        theme::divider(ui);
+    }
+    for tip in &stop.tips {
+        match tip.strip_prefix("! ") {
+            Some(warning) => line(ui, &[(warning, theme::ERROR)]),
+            None => line(ui, &[(tip, theme::MUTED)]),
+        }
+    }
+}
+
 /// Weakest first.
 fn castle_rows(ui: &mut egui::Ui, mut castles: Vec<&Castle>) {
     castles.sort_by(|a, b| a.relative_strength.total_cmp(&b.relative_strength));
@@ -2517,6 +2674,7 @@ fn config(settings: &Settings) -> overlay::Config {
         size: settings.size,
         opacity: settings.opacity,
         tracker: settings.tracker,
+        guide: settings.guide,
         dashboard: settings.dashboard,
         second_screen: settings.second_screen,
         places: settings.places,

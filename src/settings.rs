@@ -1,6 +1,6 @@
 //! What the user can change, kept in `settings.json`.
 use crate::overlay::Places;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeSet;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOD_ALT, MOD_CONTROL, MOD_SHIFT, VK_F1, VK_F4, VK_F11,
@@ -124,11 +124,22 @@ pub struct Settings {
     pub level: u32,
     /// Whether the small tracker is shown during play.
     pub tracker: bool,
+    /// Whether the leveling guide is shown in the campaign.
+    pub guide: bool,
     /// Whether the dashboard opens when the player is idle or closes the game.
     pub dashboard: bool,
     /// Whether everything shows in the dashboard on another monitor, and nothing over the game.
     pub second_screen: bool,
+    #[serde(deserialize_with = "places")]
     pub places: Places,
+}
+
+/// Older versions had fewer windows, and saved fewer places.
+fn places<'de, D: Deserializer<'de>>(from: D) -> Result<Places, D::Error> {
+    let saved = Vec::<Option<(i32, i32)>>::deserialize(from)?;
+    let mut places = Places::default();
+    places.iter_mut().zip(saved).for_each(|(place, saved)| *place = saved);
+    Ok(places)
 }
 
 impl Default for Settings {
@@ -147,6 +158,7 @@ impl Default for Settings {
             character: String::new(),
             level: 0,
             tracker: true,
+            guide: true,
             dashboard: true,
             second_screen: false,
             places: Places::default(),
@@ -203,5 +215,10 @@ mod tests {
         // Settings saved by an older version lack the newer fields.
         let old: Settings = serde_json::from_str(r#"{"size":1.15}"#).unwrap();
         assert_eq!((old.size, old.check), (1.15, settings.check));
+        let old = r#"{"size":1.15,"places":[null,null,[5,6],null,[7,8]]}"#;
+        let old: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!(old.places, [None, None, Some((5, 6)), None, Some((7, 8)), None]);
+        let saved = serde_json::to_string(&old).unwrap();
+        assert_eq!(serde_json::from_str::<Settings>(&saved).unwrap().places, old.places);
     }
 }

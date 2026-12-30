@@ -103,6 +103,11 @@ pub enum Event {
     Page {
         next: bool,
     },
+    /// The game is in front, so this is the time to see whether the player went to another zone.
+    Zone {
+        /// The dashboard is on a second screen, and nothing opens over the game.
+        dashboard: bool,
+    },
     /// Another app has this hotkey.
     Taken(Hotkey),
 }
@@ -114,13 +119,19 @@ pub enum Window {
     Stash,
     Session,
     League,
-    /// Stays while the player plays; Esc does not close it.
     Tracker,
+    Guide,
 }
 
 impl Window {
-    pub const ALL: [Self; 5] =
-        [Self::Price, Self::Stash, Self::Session, Self::League, Self::Tracker];
+    /// New ones go last, or saved places end up at the wrong window.
+    pub const ALL: [Self; 6] =
+        [Self::Price, Self::Stash, Self::Session, Self::League, Self::Tracker, Self::Guide];
+
+    /// These are small and stay while the player plays; Esc does not close them.
+    pub fn stays(self) -> bool {
+        matches!(self, Self::Tracker | Self::Guide)
+    }
 
     /// The windows that are there at all.
     pub fn used() -> impl Iterator<Item = Self> {
@@ -134,7 +145,11 @@ impl Window {
 
     /// Width and height at normal size.
     pub fn size(self) -> (f32, f32) {
-        if self == Self::Tracker { (244.0, 124.0) } else { (420.0, 680.0) }
+        match self {
+            Self::Tracker => (244.0, 124.0),
+            Self::Guide => (340.0, 340.0),
+            _ => (420.0, 680.0),
+        }
     }
 }
 
@@ -153,6 +168,7 @@ pub struct Config {
     /// In percent.
     pub opacity: u8,
     pub tracker: bool,
+    pub guide: bool,
     pub dashboard: bool,
     pub second_screen: bool,
     pub places: Places,
@@ -677,6 +693,9 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
                         if config().tracker && second.is_none() {
                             show(shared, Window::Tracker, game, None);
                         }
+                        if config().guide {
+                            on_event(Event::Zone { dashboard: second.is_some() });
+                        }
                     } else {
                         if in_game {
                             unregister();
@@ -775,6 +794,9 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
                 WM_TIMER if in_game || ours => {
                     // A monitor may have been connected or removed.
                     second = second_screen(config(), game);
+                    if in_game && config().guide {
+                        on_event(Event::Zone { dashboard: second.is_some() });
+                    }
                     let idle = input.idle() >= IDLE;
                     match &mut away {
                         None if idle && in_game && config().dashboard && second.is_none() => {
@@ -804,7 +826,7 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
                     }
                 }
                 WM_HOTKEY if msg.wParam == HOTKEY_CLOSE as WPARAM => {
-                    let closing = Window::ALL.iter().filter(|w| **w != Window::Tracker);
+                    let closing = Window::ALL.iter().filter(|window| !window.stays());
                     closing.for_each(|window| hide(shared, *window));
                 }
                 WM_HOTKEY => {
@@ -838,6 +860,9 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
                         hide(shared, Window::Tracker);
                     } else if in_game {
                         show(shared, Window::Tracker, game, None);
+                    }
+                    if !config().guide {
+                        hide(shared, Window::Guide);
                     }
                     // Gives the open ones their new size and place.
                     for window in Window::ALL.into_iter().filter(is_open) {
@@ -894,7 +919,7 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
                 inventory_timer = 0;
             }
             // Esc belongs to the game unless there is a window to close.
-            let closable = |window: &Window| *window != Window::Tracker && is_open(window);
+            let closable = |window: &Window| !window.stays() && is_open(window);
             let wanted = away.is_some() || in_game && Window::ALL.iter().any(closable);
             if wanted && !esc {
                 esc = RegisterHotKey(null_mut(), HOTKEY_CLOSE, MOD_NOREPEAT, VK_ESCAPE.into()) != 0;
@@ -1104,10 +1129,10 @@ unsafe fn show(shared: &Mutex<Shared>, window: Window, game: HWND, beside: Optio
                 GetWindowRect(handles[other as usize] as HWND, &mut taken);
                 taken
             };
-            // The tracker is small and may be covered.
-            let others = Window::ALL.into_iter().filter(|other| {
-                open[*other as usize] && *other != window && *other != Window::Tracker
-            });
+            // The small ones may be covered.
+            let others = Window::ALL
+                .into_iter()
+                .filter(|other| open[*other as usize] && *other != window && !other.stays());
             let taken: Vec<_> = others.map(area_of).collect();
             let size = (width, height);
             default_place(window, area, size, config.side, cursor().0, beside.map(area_of), &taken)
@@ -1150,6 +1175,10 @@ fn default_place(
     if window == Window::Tracker {
         // Below the game's own buff icons.
         return (game.left, game.top + (game.bottom - game.top) / 5);
+    }
+    if window == Window::Guide {
+        let tracker = Window::Tracker.size().1 / window.size().1 * height as f32;
+        return (game.left, game.top + (game.bottom - game.top) / 5 + tracker.ceil() as i32);
     }
     if let Some(from) = neighbour {
         // The neighbour may hang over the bottom edge.
@@ -1269,6 +1298,9 @@ mod tests {
         // Left of it is taken, so it goes to the far side.
         assert_eq!(place(0, at(1580)), (1160, 200));
         assert_eq!(place(0, at(700)), (1120, 200));
+        let small = |window, size| default_place(window, game, size, Side::Left, 0, None, &[]);
+        assert_eq!(small(Window::Tracker, (244, 124)), (100, 216));
+        assert_eq!(small(Window::Guide, (340, 340)), (100, 340));
         let narrow = RECT { right: 900, ..game };
         let taken = [at(100).unwrap(), at(480).unwrap()];
         let full = default_place(Window::Stash, narrow, (420, 680), Side::Left, 0, at(480), &taken);

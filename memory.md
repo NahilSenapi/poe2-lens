@@ -15,6 +15,7 @@ PoE2 Lens, a Path of Exile 2 overlay in Rust: fast, clean, responsive, and light
 | Stash tracker | Done by reading the screen, but switched off by the owner on 2026-12-30 until GGG releases a stash API for Path of Exile 2. `stash::ON` in `src/stash.rs` brings back everything, profit included |
 | League tab (castles) and XP penalty | Done |
 | Separate movable windows, pinned tracker, dashboard | Done |
+| Leveling guide that follows the zones | Done, never tried in the real game |
 | Profit per map, session history, deadly waystone mods, price trends, settings | Done |
 
 ## Official API (checked 2026-12-30, https://www.pathofexile.com/developer/docs)
@@ -39,7 +40,9 @@ PoE2 Lens, a Path of Exile 2 overlay in Rust: fast, clean, responsive, and light
 - **Fonts:** Alegreya SC for titles and Alegreya for text (Open Font License, `assets/`), chosen for being close to the game's lettering; blackletter (Grenze) looked wrong to the owner, and Marcellus is what makes the PoE Overlay look. Saved at fixed weights, Latin and Cyrillic only. The full-height, fixed-width digits were made the default, because egui cannot switch them on and timers would jitter.
 - **Prices:** anything the currency exchange trades is priced from poe.ninja, everything else from trade listings.
 - **Sessions** start with the first map and end when the game closes (owner's request, 2026-12-30). "Start new session" outside a map waits for the next one.
-- **Session time:** read from `Client.txt` once a second, only while the tracker or a session page is on screen. Going back into the same map (same area and seed) continues its timer.
+- **Session time:** read from `Client.txt` once a second, only while the tracker or a session page is on screen, and by the leveling guide. Going back into the same map (same area and seed) continues its timer.
+- **Leveling guide** (owner's request, after XileHUD, whose GPL code and data must not be used): `assets/guide.json` is made from domistae/poe2-leveling, with zone ids from Lailloken/Exile-UI, both MIT. League-only steps were left out. The zone comes from "Generating level" lines in `Client.txt`, looked at every 2 seconds while the game is in front. Zones come up more than once, so `Guide::enter` only moves on to the next stop or to a zone not seen before; otherwise it shows the earlier visit. The guide's text was not checked against the game.
+- **Adding a window:** put it last in `Window::ALL`. Saved places are a list in that order.
 - **Focus:** the windows over the game never take focus from the game. This means it cannot have text fields, so everything is a click.
 - **Hotkeys:** registered only while the game is in front, so Ctrl+D keeps working in other apps. Ctrl+D was chosen because other PoE 2 price checkers use it.
 - **One key press, one action:** the hotkey sends a single Ctrl+C, the game's own item copy. Never automate more than that, and never read game memory.

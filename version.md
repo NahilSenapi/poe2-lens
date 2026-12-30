@@ -9,6 +9,11 @@ This project uses [Semantic Versioning](https://semver.org): MAJOR.MINOR.PATCH.
 While the version is 0.x, a MINOR release may also break things.
 The version number lives in `Cargo.toml`. Add an entry here for each one; `release.ps1` checks for it.
 
+## 0.7.0 (2026-12-30)
+
+- A leveling guide for all six acts that turns to the zone you enter: what to do, what it gives, what is optional, and tips. It shows in a small window in campaign zones only, and as a page in the dashboard
+- Back and Next correct it when it is at the wrong place. Turn it off under Settings, "Leveling guide in the zones of the campaign"
+
 ## 0.6.0 (2026-12-30)
 
 - Gold and XP of each map, in the list of maps on the Session page
