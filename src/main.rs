@@ -906,7 +906,8 @@ impl App {
         }
     }
 
-    fn exchange(&self, ui: &mut egui::Ui, Quote { price, trend, .. }: Quote) {
+    fn exchange(&self, ui: &mut egui::Ui, quote: Quote) {
+        let (price, trend) = (quote.price, quote.trend());
         let stack = self.item.as_ref().and_then(|item| item.stack).unwrap_or(1);
         ui.vertical_centered(|ui| {
             ui.label("Currency exchange price");
@@ -931,8 +932,8 @@ impl App {
         }
         let market = &mut self.market;
         if market.league != self.league {
-            let search = std::mem::take(&mut market.search);
-            *market = Market { league: self.league.clone(), search, ..Market::default() };
+            let (search, category) = (std::mem::take(&mut market.search), market.category);
+            *market = Market { league: self.league.clone(), search, category, ..Market::default() };
         }
         // The dashboard also draws itself while it is hidden.
         if self.hotkeys.is_shown(None) {
@@ -977,17 +978,36 @@ impl App {
             };
             ui.colored_label(theme::MUTED, format!("{loaded}, from poe.ninja"));
         });
+        let hint = match market.category {
+            "" => "Search for an item...".to_owned(),
+            category => format!("Search in {category}..."),
+        };
         let search = egui::TextEdit::singleline(&mut market.search)
-            .hint_text("Search for an item...")
+            .hint_text(hint)
             .desired_width(f32::INFINITY);
         ui.add(search);
+        let filled = |label: &str| market.prices.values().any(|quote| quote.category == label);
+        let labels = trade::EXCHANGE_CATEGORIES.map(|(_, label)| label);
+        ui.horizontal_wrapped(|ui| {
+            for category in [""].into_iter().chain(labels.into_iter().filter(|c| filled(c))) {
+                let label = if category.is_empty() { "Overview" } else { category };
+                let on = market.category == category;
+                let response = ui.add(egui::Button::selectable(on, label));
+                if on {
+                    theme::polish(ui, &response);
+                }
+                if response.clicked() {
+                    market.category = category;
+                }
+            }
+        });
         ui.add_space(4.0);
 
         let market = &self.market;
         let favourites = &self.settings.favourites;
         let pictures = &mut self.pictures;
         let mut clicked = None;
-        if market.search.trim().is_empty() {
+        if market.search.trim().is_empty() && market.category.is_empty() {
             theme::section(ui, |ui| {
                 ui.label("Favourites");
                 if favourites.is_empty() {
@@ -1026,7 +1046,10 @@ impl App {
             theme::section(ui, |ui| {
                 let rows: Vec<_> = market.found().into_iter().map(|(n, q)| (n, Some(q))).collect();
                 if rows.is_empty() {
-                    ui.label("Nothing on the currency exchange has that in its name.");
+                    ui.label(match market.category {
+                        "" => "Nothing on the currency exchange has that in its name.".to_owned(),
+                        category => format!("Nothing in {category} has that in its name."),
+                    });
                     ui.colored_label(theme::MUTED, "Equipment and uniques are not sold there.");
                 } else {
                     clicked = market_rows(ui, "found", &rows, favourites, pictures, market);
@@ -2528,7 +2551,7 @@ fn priced(
     let prices = client.exchange_prices(league)?;
     let stack = |(name, count)| {
         let quote = prices.get(&name);
-        Stack { price: quote.map(|q| q.price), trend: quote.and_then(|q| q.trend), name, count }
+        Stack { price: quote.map(|q| q.price), trend: quote.and_then(|q| q.trend()), name, count }
     };
     Ok(counts.into_iter().map(stack).collect())
 }
@@ -2689,17 +2712,34 @@ fn market_rows(
     const GEM: f32 = 30.0;
     const PICTURE: f32 = 24.0;
     let name_at = (GEM + PICTURE) / ui.available_width();
-    theme::row_header(ui, &[(name_at, "Item"), (0.6, "Price"), (0.82, "7 days")]);
+    // Room for more than a half of the page has.
+    let wide = ui.available_width() > 520.0;
+    let [price_at, trend_at] = if wide { [0.44, 0.74] } else { [0.6, 0.82] };
+    const TRADED: f32 = 0.6;
+    const LINE: f32 = 0.84;
+    let mut header = vec![(name_at, "Item"), (price_at, "Price"), (trend_at, "7 days")];
+    if wide {
+        header.insert(2, (TRADED, "Traded"));
+    }
+    theme::row_header(ui, &header);
     let mut clicked = None;
     for &(name, quote) in rows {
         let price = match quote {
             Some(quote) => theme::bold(short_price(quote.price), 15.0),
             None => RichText::new("No price").color(theme::MUTED),
         };
-        let trend = quote.and_then(|quote| quote.trend).map_or("-".into(), |trend| {
+        let trend = quote.and_then(|quote| quote.trend());
+        let change = trend.map_or("-".into(), |trend| {
             RichText::new(format!("{trend:+.0}%")).color(trend_color(trend))
         });
-        let row = theme::row(ui, &[(name_at, name.into()), (0.6, price), (0.82, trend)]);
+        let mut columns = vec![(name_at, name.into()), (price_at, price), (trend_at, change)];
+        if wide {
+            let traded = quote.map_or("-".to_owned(), |quote| {
+                format!("{} div", compact(quote.traded).trim_start_matches('+'))
+            });
+            columns.insert(2, (TRADED, traded.into()));
+        }
+        let row = theme::row(ui, &columns);
         if !ui.is_rect_visible(row) {
             continue;
         }
@@ -2708,7 +2748,19 @@ fn market_rows(
         let picture = rest.with_max_x(rest.left() + PICTURE).shrink2(vec2(0.0, 1.0));
         item_picture(ui, picture, pictures, &market.pictures, name);
         // The name may be cut off in the row.
-        if click.on_hover_text(format!("{name}\nOpen on the wiki")).clicked() {
+        let mut hover = name.to_owned();
+        if let (Some(days), Some(trend)) = (quote.and_then(|quote| quote.history), trend) {
+            if wide {
+                let area = row.with_min_x(row.left() + row.width() * LINE).shrink2(vec2(10.0, 5.0));
+                // It starts at the price of 7 days ago.
+                let values: Vec<_> = [0.0].into_iter().chain(days).collect();
+                theme::sparkline(ui, area, &values, trend_color(trend));
+            }
+            let days = days.map(|day| format!("{day:+.0}%")).join("  ");
+            hover += &format!("\nAgainst the divine orb, after each of the last 7 days:\n{days}");
+        }
+        hover += "\nOpen on the wiki";
+        if click.on_hover_text(hover).clicked() {
             overlay::open_url(&trade::wiki_url(name));
         }
         let gem = gem.with_min_x(gem.left() + 6.0);

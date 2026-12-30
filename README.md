@@ -29,7 +29,7 @@ On PlayStation controllers, View is the Create or Share button and LB is L1. Hot
 
 **Gold and XP of each map:** on the Session page, turn on **Track gold and XP of each map by itself**. Each time you press your inventory key, the app takes one picture of the game, reads your gold and XP, and throws the picture away. Open your inventory once per map, before you leave it, for exact numbers. Not available with a controller yet; use the shortcut above.
 
-**Market:** a page on the dashboard with the divine to exalted rate, what rose and fell most in 7 days, and a search over everything on the currency exchange. Click the gem next to an item to keep it under Favourites. Prices are from poe.ninja, up to an hour old.
+**Market:** a page on the dashboard with the divine to exalted rate, what rose and fell most in 7 days, every item by category, and a search over everything on the currency exchange. The lists show the price, how much is traded, and a small line of the last 7 days; hover a row for the change after each day. Click the gem next to an item to keep it under Favourites. Prices are from poe.ninja, up to an hour old.
 
 **Maps:** a page on the dashboard with every map you played, your deaths, and averages. Time and deaths come from the game's log file, so maps played without the app show up as well, but without XP and gold. Pick your character on the Session page to count deaths.
 

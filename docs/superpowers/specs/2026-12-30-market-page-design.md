@@ -54,6 +54,16 @@ Each row shows a gem that adds or removes the favourite, the name, the price and
 
 The owner asked for item pictures after trying the page. They come from poe.ninja, whose price answers name one for every item.
 
+## Added later: categories, traded value and history
+
+Asked for by the owner after a look at PoE Overlay II's market page.
+
+- **Categories:** one row of buttons below the search box, "Overview" first. Overview is the page as described above. A category lists all its items, most valuable first, and the search then looks only within it. Empty ones are left out.
+- **Traded:** the value described under "Behaviour", in divine orbs. Not called "24 hours", because poe.ninja does not say so.
+- **7 days:** the percentage, and a small line of the price against the divine orb after each day. Hovering a row lists the numbers. Changes under 10 points do not fill the line's height, so that small ones look small.
+- Rising and falling have half the page each, so they keep the short form.
+- poe.ninja's daily values are against the currency an item trades for most. Each is multiplied by what that currency did on the same day.
+
 ## Tests
 
 - `read_prices` reads the traded value and converts it to divine.

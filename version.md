@@ -13,6 +13,7 @@ The version number lives in `Cargo.toml`. Add an entry here for each one; `relea
 
 - Market page on the dashboard: the divine to exalted rate, your favourite items, what rose and fell most in 7 days, and a search over everything on the currency exchange
 - Pictures of the items on the Market page
+- Categories on the Market page, how much of each item is traded, and a small line of its price over the last 7 days
 - Maps page on the dashboard: every map with time, deaths, XP and gold, kept across sessions, and averages for today, 7 days or all. It starts with the maps still in the game's log
 - XP of a map is shown as a number instead of a share of the level
 - The price-check key also prices an open ritual window, when the mouse is not on an item. Ctrl+Shift+D now reads only gold and XP

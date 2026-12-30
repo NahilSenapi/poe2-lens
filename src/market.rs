@@ -18,6 +18,8 @@ pub struct Market {
     /// Why loading failed. Nothing is loaded again until the user says so.
     pub error: Option<String>,
     pub search: String,
+    /// The chosen category's shown name. Empty for the overview.
+    pub category: &'static str,
 }
 
 pub type Entry<'a> = (&'a str, Quote);
@@ -33,11 +35,14 @@ impl Market {
         self.prices.iter().map(|(name, quote)| (name.as_str(), *quote))
     }
 
-    /// Items whose name contains the search text, most valuable first.
+    /// Items of the chosen category whose name contains the search text, most valuable first.
     pub fn found(&self) -> Vec<Entry<'_>> {
         let text = self.search.trim().to_lowercase();
-        let mut found: Vec<_> =
-            self.entries().filter(|(name, _)| name.to_lowercase().contains(&text)).collect();
+        let mut found: Vec<_> = self
+            .entries()
+            .filter(|(_, quote)| self.category.is_empty() || quote.category == self.category)
+            .filter(|(name, _)| name.to_lowercase().contains(&text))
+            .collect();
         found.sort_by(|a, b| by(b.1.price.divine, a.1.price.divine, a, b));
         found
     }
@@ -45,7 +50,7 @@ impl Market {
     /// What rose and what fell most in 7 days.
     pub fn movers(&self) -> [Vec<Entry<'_>>; 2] {
         [1.0, -1.0].map(|direction| {
-            let change = |entry: &Entry| entry.1.trend.unwrap_or(0.0) * direction;
+            let change = |entry: &Entry| entry.1.trend().unwrap_or(0.0) * direction;
             let mut movers: Vec<_> = self
                 .entries()
                 .filter(|entry| entry.1.traded >= MIN_TRADED && change(entry) > 0.0)
@@ -70,7 +75,9 @@ mod tests {
     fn market(items: &[(&str, f64, Option<f64>, f64)]) -> Market {
         let prices = items.iter().map(|&(name, divine, trend, traded)| {
             let price = ExchangePrice { divine, exalted: divine * 400.0 };
-            (name.to_owned(), Quote { price, trend, traded })
+            let history = trend.map(|trend| [trend; 7]);
+            let category = if name.starts_with("Omen") { "Ritual" } else { "Currency" };
+            (name.to_owned(), Quote { price, history, traded, category })
         });
         Market { prices: prices.collect(), ..Market::default() }
     }
@@ -108,8 +115,12 @@ mod tests {
         ]);
         market.search = " oMEN ".to_owned();
         assert_eq!(names(&market.found()), ["Omen of the Hunt", "Omen of Light"]);
-        market.search = "nothing".to_owned();
+        market.category = "Currency";
         assert!(market.found().is_empty());
+        market.search.clear();
+        assert_eq!(names(&market.found()), ["Mirror of Kalandra"]);
+        market.category = "Ritual";
+        assert_eq!(names(&market.found()), ["Omen of the Hunt", "Omen of Light"]);
     }
 
     #[test]

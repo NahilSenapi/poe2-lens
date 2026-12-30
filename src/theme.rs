@@ -1045,6 +1045,28 @@ pub fn line(ui: &mut Ui, points: &[Point], ends: [&str; 2]) {
     }
 }
 
+/// Where a small line goes within an area, with its values from low to high.
+fn spark(values: &[f64], area: Rect) -> Vec<Pos2> {
+    /// Changes below this many percentage points do not fill the height.
+    const LEAST: f64 = 10.0;
+    let low = values.iter().copied().fold(f64::MAX, f64::min);
+    let high = values.iter().copied().fold(f64::MIN, f64::max);
+    let span = (high - low).max(LEAST);
+    let low = f64::midpoint(low, high) - span / 2.0;
+    let step = area.width() / (values.len() - 1).max(1) as f32;
+    let height = |value: f64| area.bottom() - area.height() * ((value - low) / span) as f32;
+    let spots = values.iter().enumerate();
+    spots.map(|(i, value)| pos2(area.left() + step * i as f32, height(*value))).collect()
+}
+
+/// A small line without scales, for a list, over a faint one at the height where it starts.
+pub fn sparkline(ui: &Ui, area: Rect, values: &[f64], color: Color32) {
+    let spots = spark(values, area);
+    let Some(first) = spots.first() else { return };
+    ui.painter().hline(area.x_range(), first.y, Stroke::new(1.0, GOLD_DIM));
+    ui.painter().add(Shape::line(spots, Stroke::new(2.0, color)));
+}
+
 /// The page's one main action.
 pub fn main_button(ui: &mut Ui, enabled: bool, label: &str) -> Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
@@ -1226,6 +1248,20 @@ fn row_text(ui: &mut Ui, rect: Rect, columns: &[(f32, RichText)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_lines_do_not_overstate_small_changes() {
+        let area = Rect::from_min_max(pos2(0.0, 0.0), pos2(70.0, 20.0));
+        let height = |values: &[f64]| {
+            let spots = spark(values, area);
+            assert!(spots.iter().all(|spot| area.contains(*spot)), "{spots:?}");
+            assert_eq!((spots[0].x, spots[spots.len() - 1].x), (0.0, 70.0));
+            spots[0].y - spots[spots.len() - 1].y
+        };
+        assert_eq!(height(&[0.0, 50.0, 300.0]), 20.0);
+        assert_eq!(height(&[0.0, -50.0]), -20.0);
+        assert!((height(&[0.0, 1.0]) - 2.0).abs() < 1e-3);
+    }
 
     #[test]
     fn rounds_the_values_beside_a_chart() {

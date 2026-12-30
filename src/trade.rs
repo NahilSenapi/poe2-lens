@@ -24,22 +24,23 @@ const PICTURES: &str = "https://assets.poe.ninja/";
 /// poe.ninja refreshes PoE 2 prices about once an hour.
 pub const PRICE_LIFETIME: Duration = Duration::from_secs(60 * 60);
 const DATA_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
-const EXCHANGE_CATEGORIES: [&str; 15] = [
-    "Currency",
-    "Fragments",
-    "Abyss",
-    "UncutGems",
-    "LineageSupportGems",
-    "Essences",
-    "SoulCores",
-    "Idols",
-    "Runes",
-    "Ritual",
-    "Expedition",
-    "Delirium",
-    "Breach",
-    "Verisium",
-    "Forgemarks",
+/// As poe.ninja calls them, and as shown.
+pub const EXCHANGE_CATEGORIES: [(&str, &str); 15] = [
+    ("Currency", "Currency"),
+    ("Fragments", "Fragments"),
+    ("Abyss", "Abyss"),
+    ("UncutGems", "Uncut gems"),
+    ("LineageSupportGems", "Lineage supports"),
+    ("Essences", "Essences"),
+    ("SoulCores", "Soul cores"),
+    ("Idols", "Idols"),
+    ("Runes", "Runes"),
+    ("Ritual", "Ritual"),
+    ("Expedition", "Expedition"),
+    ("Delirium", "Delirium"),
+    ("Breach", "Breach"),
+    ("Verisium", "Verisium"),
+    ("Forgemarks", "Forgemarks"),
 ];
 /// Item pictures downloaded at the same time.
 const DOWNLOADS: usize = 4;
@@ -94,10 +95,19 @@ impl std::iter::Sum for ExchangePrice {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Quote {
     pub price: ExchangePrice,
-    /// Change against the divine orb over the last 7 days, in percent.
-    pub trend: Option<f64>,
+    /// Change against the divine orb since 7 days ago, in percent, after each of those days.
+    pub history: Option<[f64; 7]>,
     /// How much of it changes hands, in divine orbs. poe.ninja does not say over what time.
     pub traded: f64,
+    /// Its shown name, from `EXCHANGE_CATEGORIES`.
+    pub category: &'static str,
+}
+
+impl Quote {
+    /// The change over all 7 days.
+    pub fn trend(&self) -> Option<f64> {
+        self.history.map(|days| days[6])
+    }
 }
 
 pub enum Answer {
@@ -286,8 +296,8 @@ impl Client {
         if !fresh {
             let mut by_name = HashMap::new();
             let mut pictures = HashMap::new();
-            let mut growth = HashMap::from([("divine".to_owned(), 1.0)]);
-            for category in EXCHANGE_CATEGORIES {
+            let mut growth = HashMap::from([("divine".to_owned(), [1.0; 7])]);
+            for (category, label) in EXCHANGE_CATEGORIES {
                 let url = format!("{NINJA}?league={}&type={category}", encode(league));
                 let mut response =
                     self.agent.get(url).call().context("Cannot reach poe.ninja for prices")?;
@@ -295,7 +305,7 @@ impl Client {
                     bail!("poe.ninja error {}", response.status().as_u16());
                 }
                 let overview = response.body_mut().read_json()?;
-                read_prices(&overview, &mut by_name, &mut growth);
+                read_prices(&overview, label, &mut by_name, &mut growth);
                 read_pictures(&overview, &mut pictures);
             }
             crate::log!("poe.ninja: {} prices for {league}", by_name.len());
@@ -467,12 +477,24 @@ pub fn icon_file(image: &str) -> String {
         .collect()
 }
 
+/// By what factor a price changed since 7 days ago, after each of those days.
+fn factors(line: &Value) -> Option<[f64; 7]> {
+    let mut last = 0.0;
+    let days = line["sparkline"]["data"].as_array()?.iter().map(|day| {
+        // Without a sale the price stays as it was.
+        last = day.as_f64().unwrap_or(last);
+        1.0 + last / 100.0
+    });
+    days.collect::<Vec<_>>().try_into().ok()
+}
+
 /// `growth` collects by what factor each currency's own price in divine orbs changed over 7 days.
 /// The currencies other items are traded for are in the first category.
 fn read_prices(
     overview: &Value,
+    category: &'static str,
     by_name: &mut HashMap<String, Quote>,
-    growth: &mut HashMap<String, f64>,
+    growth: &mut HashMap<String, [f64; 7]>,
 ) {
     let core = &overview["core"];
     // Every value is in the primary currency; rates convert that into the others.
@@ -484,25 +506,25 @@ fn read_prices(
     let names: HashMap<&str, &str> = array("items")
         .filter_map(|item| Some((item["id"].as_str()?, item["name"].as_str()?)))
         .collect();
-    let factor = |line: &Value| Some(1.0 + line["sparkline"]["totalChange"].as_f64()? / 100.0);
     for line in array("lines").filter(|line| line["maxVolumeCurrency"] == "divine") {
-        if let (Some(id @ ("chaos" | "exalted")), Some(factor)) =
-            (line["id"].as_str(), factor(line))
+        if let (Some(id @ ("chaos" | "exalted")), Some(factors)) =
+            (line["id"].as_str(), factors(line))
         {
-            growth.insert(id.to_owned(), factor);
+            growth.insert(id.to_owned(), factors);
         }
     }
     by_name.extend(array("lines").filter_map(|line| {
         let name = names.get(line["id"].as_str()?)?;
         let value = line["primaryValue"].as_f64()?;
         let price = ExchangePrice { divine: value * divine, exalted: value * exalted };
-        // Each trend is against the currency the item trades for most, which moves as well.
-        let trend = (line["id"] != "divine")
-            .then(|| Some(factor(line)? * growth.get(line["maxVolumeCurrency"].as_str()?)?))
-            .flatten()
-            .map(|factor| (factor - 1.0) * 100.0);
+        // Each change is against the currency the item trades for most, which moves as well.
+        let growth = line["maxVolumeCurrency"].as_str().and_then(|currency| growth.get(currency));
+        let history = factors(line)
+            .zip(growth)
+            .filter(|_| line["id"] != "divine")
+            .map(|(own, other)| std::array::from_fn(|day| (own[day] * other[day] - 1.0) * 100.0));
         let traded = line["volumePrimaryValue"].as_f64().unwrap_or(0.0) * divine;
-        Some(((*name).to_owned(), Quote { price, trend, traded }))
+        Some(((*name).to_owned(), Quote { price, history, traded, category }))
     }));
 }
 
@@ -791,19 +813,27 @@ mod tests {
                 { "id": "chaos", "name": "Chaos Orb" }, { "id": "divine", "name": "Divine Orb" },
             ],
             "lines": [
-                { "id": "omen", "primaryValue": 0.5, "volumePrimaryValue": 120.5, "maxVolumeCurrency": "chaos", "sparkline": { "totalChange": -25 } },
-                { "id": "chaos", "primaryValue": 0.1, "maxVolumeCurrency": "divine", "sparkline": { "totalChange": 100 } },
-                { "id": "divine", "primaryValue": 1, "maxVolumeCurrency": "chaos", "sparkline": { "totalChange": -50 } },
+                { "id": "omen", "primaryValue": 0.5, "volumePrimaryValue": 120.5, "maxVolumeCurrency": "chaos", "sparkline": { "data": [0, 10, null, 0, 0, 0, -25] } },
+                { "id": "chaos", "primaryValue": 0.1, "maxVolumeCurrency": "divine", "sparkline": { "data": [0, 50, 50, 100, 100, 100, 100] } },
+                { "id": "divine", "primaryValue": 1, "maxVolumeCurrency": "chaos", "sparkline": { "data": [0, 0, 0, 0, 0, 0, -50] } },
                 { "id": "unknown", "primaryValue": 1 },
             ],
         });
         let mut prices = HashMap::new();
-        let mut growth = HashMap::from([("divine".to_owned(), 1.0)]);
-        read_prices(&overview, &mut prices, &mut growth);
+        let mut growth = HashMap::from([("divine".to_owned(), [1.0; 7])]);
+        read_prices(&overview, "Ritual", &mut prices, &mut growth);
         assert_eq!(prices.len(), 3);
-        assert_eq!((prices["Chaos Orb"].trend, prices["Divine Orb"].trend), (Some(100.0), None));
+        assert_eq!(
+            (prices["Chaos Orb"].trend(), prices["Divine Orb"].trend()),
+            (Some(100.0), None)
+        );
         let price = ExchangePrice { divine: 0.5, exalted: 200.0 };
-        assert_eq!(prices["Omen of Chance"], Quote { price, trend: Some(50.0), traded: 120.5 });
+        let omen = prices["Omen of Chance"];
+        assert_eq!((omen.price, omen.traded, omen.category), (price, 120.5, "Ritual"));
+        // Times what the chaos orb did on the same day. A day without a value is like the one before.
+        let wanted = [0.0, 65.0, 65.0, 100.0, 100.0, 100.0, 50.0];
+        let close = |(a, b): (f64, f64)| (a - b).abs() < 1e-9;
+        assert!(omen.history.unwrap().into_iter().zip(wanted).all(close), "{omen:?}");
         assert_eq!(prices["Chaos Orb"].traded, 0.0);
         // Everything is in the primary currency, which is not always the divine orb.
         let overview = json!({
@@ -811,8 +841,9 @@ mod tests {
             "items": [{ "id": "omen", "name": "Omen of Chance" }],
             "lines": [{ "id": "omen", "primaryValue": 200, "volumePrimaryValue": 40_000 }],
         });
-        read_prices(&overview, &mut prices, &mut growth);
-        assert_eq!(prices["Omen of Chance"], Quote { price, trend: None, traded: 100.0 });
+        read_prices(&overview, "Ritual", &mut prices, &mut growth);
+        let wanted = Quote { price, history: None, traded: 100.0, category: "Ritual" };
+        assert_eq!(prices["Omen of Chance"], wanted);
     }
 
     #[test]
