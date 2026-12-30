@@ -244,8 +244,9 @@ pub fn ritual<'a>(
 ) -> Option<Vec<(Match<'a>, u32)>> {
     let title = ritual_title(words)?;
     let cell = RITUAL_CELL * picture.height as f32;
-    let left = title.x + title.width / 2.0 - cell * RITUAL_COLUMNS as f32 / 2.0;
-    let top = title.y + title.height / 2.0 + cell * 2.16;
+    let (x, y) = title_center(picture, title);
+    let left = x - cell * RITUAL_COLUMNS as f32 / 2.0;
+    let top = y + cell * 2.16;
     let unit = picture.height as f32 / LAYOUT_HEIGHT;
     let (mut items, mut unknown) = (Vec::new(), 0);
     for row in 0..RITUAL_ROWS {
@@ -273,6 +274,19 @@ pub fn ritual<'a>(
 fn is_dark(picture: &Picture, x: f32, y: f32, size: f32) -> bool {
     let inside = picture.cut(x + size * 0.2, y + size * 0.2, size * 0.6, size * 0.6, 12, 12);
     inside.pixels.iter().all(|[b, g, r, _]| *b.max(g).max(r) < 70)
+}
+
+/// In a picture of the whole screen Windows places a word up to 60 pixels beside where it is, which
+/// would shift the grid by most of a cell. Reading only the part around it gets that right.
+fn title_center(picture: &Picture, title: &Word) -> (f32, f32) {
+    let center = |word: &Word| (word.x + word.width / 2.0, word.y + word.height / 2.0);
+    let (x, y) = (title.x - title.height * 4.0, title.y - title.height);
+    let (width, height) = (title.width + title.height * 8.0, title.height * 3.0);
+    let around = picture.cut(x, y, width, height, width as usize, height as usize);
+    match around.words().ok().as_deref().and_then(ritual_title).map(center) {
+        Some((inside, down)) => (x + inside, y + down),
+        None => center(title),
+    }
 }
 
 pub fn ritual_title(words: &[Word]) -> Option<&Word> {
@@ -542,6 +556,23 @@ mod tests {
         for text in ["12/34", "1,54", "54", "", ",123", "1,2a3"] {
             assert_eq!(gold_amount(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn finds_the_true_place_of_the_ritual_title() {
+        let image = include_bytes!("../assets/test-ritual-title.png");
+        let image = image::load_from_memory(image).unwrap().into_rgba8();
+        let pixels = image.as_raw().as_chunks().0.iter().map(|[r, g, b, _]| [*b, *g, *r, 0]);
+        let picture = Picture { width: 560, height: 200, pixels: pixels.collect() };
+        // As Windows placed it in pictures of the whole screen. It is at 202 to 353.
+        for (x, height) in [(178.0, 28.0), (155.0, 34.0), (260.0, 37.0)] {
+            let word = Word { text: "FAVOURS".into(), x, y: 86.0, width: 153.0, height };
+            let (x, y) = title_center(&picture, &word);
+            assert!((x - 277.5).abs() < 2.0 && (y - 99.5).abs() < 2.0, "{x} {y}");
+        }
+        // Where nothing can be read, the first answer has to do.
+        let word = Word { text: "FAVOURS".into(), x: 20.0, y: 10.0, width: 40.0, height: 8.0 };
+        assert_eq!(title_center(&blank(300, 200), &word), (40.0, 14.0));
     }
 
     #[test]

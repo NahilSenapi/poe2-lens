@@ -17,10 +17,16 @@ The version number lives in `Cargo.toml`. Add an entry here for each one; `relea
 - Maps page on the dashboard: every map with time, deaths, XP and gold, kept across sessions, and averages for today, 7 days or all. It starts with the maps still in the game's log
 - XP of a map is shown as a number instead of a share of the level
 - The price-check key also prices an open ritual window, when the mouse is not on an item. Ctrl+Shift+D now reads only gold and XP
+- The price window shows only the price check: no buttons for other pages, and the price-check key closes the Session and League windows
 - A click on the game closes the price window. The other windows stay until Esc
 - Fixed: the endgame town counted as a map
 - Fixed: the time in a map was lost when the game crashed or was closed in it
 - Fixed: XP read before the level was known was left out of a map
+- Fixed: ritual items could be missed or get the wrong name, because the place of the window's title was measured wrong
+- Fixed: one item picture that could not be loaded stopped all ritual prices
+- Fixed: the leveling guide went back to old steps in town after a zone that only first characters need, and jumped ahead after a short look into a later zone
+- Fixed: a window could open over another app just after leaving the game
+- Fixed: the leveling guide could cover an open window
 - The castles load only while they are on screen
 - Hotkeys can use Ctrl+Alt, such as Ctrl+Alt+D for a price check. Choose it under Settings
 

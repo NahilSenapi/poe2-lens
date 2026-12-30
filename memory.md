@@ -58,6 +58,7 @@ PoE2 Lens, a Path of Exile 2 overlay in Rust: fast, clean, responsive, and light
 
 The official API offers none of this for PoE 2 (see above), so Ctrl+Shift+D (gold and XP) and Ctrl+D with the mouse off items (ritual window) take one picture of the game and `src/scan.rs` reads it. One press, one picture: never poll. The picture is not saved or sent anywhere.
 
+- **The price window shows only the price check** (owner's wish): no doors to other windows and no Home. The Session window has those, and Ctrl+Shift+D opens it.
 - **A click on the game closes the price window** (owner's wish). The hotkey thread looks at the mouse buttons only while that window is open, and never holds the click back.
 - **Ritual prices have no key of their own** (owner's choice). GGG's rule: "Reading from the screen or clipboard may only be performed once per manual key press." So Ctrl+D looks at the screen only if the game copied nothing, and then the clipboard is not read. On an item in the ritual window it prices just that item.
 - **Tracking by itself** (owner's request, after PoE Overlay II): GGG's rule is one reading per manual key press while the user is aware of it, so a timer or a map change must never trigger one. The player's own inventory key does (`Event::Inventory`), half a second after the press. That this counts is our reading of the rule, not GGG's word. Hence off by default, with the explanation next to the switch. Overwolf offers its apps gold and XP directly (`character_gold`, `character_exp`), which is probably how PoE Overlay II does it; this app cannot use that.
@@ -67,7 +68,7 @@ The official API offers none of this for PoE 2 (see above), so Ctrl+Shift+D (gol
 - **Stash tabs:** recognised by where their slots are. The right tab scored 1.00 on 5 screenshots, the best wrong one 0.54.
 - **Slot labels:** the borrowed layout had six special essences wrong. Each filled slot is now also compared with the item pictures, and a clearly different item wins. Only Currency, Essence, Expedition, Abyss and most of Ritual were checked against a screenshot.
 - **Counts:** compared with pictures of the game's digits, because Windows' text recognition misses single digits. All 33 counts checked against a hand-made list were right, "13.2K" included. The game rounds large counts itself.
-- **Gold and the ritual title:** Windows' own text recognition (`Windows.Media.Ocr`), so nothing is bundled. Gold needs the inventory open.
+- **Gold and the ritual title:** Windows' own text recognition (`Windows.Media.Ocr`), so nothing is bundled. In a picture of the whole screen it can place a word up to 60 pixels beside where it is, so the title is read a second time from the part around it before the grid is laid (same picture, no second look at the screen). Gold needs the inventory open.
 - **XP:** the share of the bar that is filled. The level comes from "is now level" lines in the log.
 - **Ritual items:** compared with the official item pictures, downloaded once (590 files, about 6 MB) into the app data folder. With all 590 pictures, a test on synthetic copies gave 551 right, 36 too close to call and 3 wrong. Close calls show both names and no price.
 - **Darkened ritual items** (too expensive to buy) should match in grey. No usable screenshot of one was found, so this is untested.

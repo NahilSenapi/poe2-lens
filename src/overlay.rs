@@ -871,6 +871,11 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
                                 Some(text) => Event::Copied(text),
                                 None => Event::Nothing(take_picture(game, |_, _| true)),
                             });
+                            // Not earlier, or they could still be fading in the picture.
+                            let others = Window::ALL.iter().filter(|w| !w.stays());
+                            others
+                                .filter(|w| **w != Window::Price)
+                                .for_each(|window| hide(shared, *window));
                             present(Window::Price, game, second, None);
                         }
                     }
@@ -897,6 +902,9 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
                         show(shared, window, game, None);
                     }
                 }
+                // The answer to a key press can come after the player went to another app.
+                WM_SHOW if !in_game && second.is_none() => {}
+                WM_SHOW if msg.wParam == Window::Guide as WPARAM && !config().guide => {}
                 WM_SHOW if IsWindow(game) != 0 => {
                     let beside = usize::try_from(msg.lParam).ok().map(|i| Window::ALL[i]);
                     present(Window::ALL[msg.wParam], game, second, beside);
@@ -1195,6 +1203,13 @@ unsafe fn show(shared: &Mutex<Shared>, window: Window, game: HWND, beside: Optio
                 | SWP_ASYNCWINDOWPOS
                 | if stays { SWP_NOMOVE } else { 0 },
         );
+        // The small ones never cover what the player opened to read.
+        if window.stays() {
+            for large in Window::ALL.into_iter().filter(|w| open[*w as usize] && !w.stays()) {
+                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+                SetWindowPos(handles[large as usize] as HWND, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            }
+        }
         if !open[window as usize] || done == 0 {
             crate::log!(
                 "show {window:?}: {width}x{height} at {x}, {y}, moved by hand: {}, scale {scale:.2}, opacity {}%, done: {}",

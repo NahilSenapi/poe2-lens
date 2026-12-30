@@ -18,6 +18,9 @@ pub struct Step {
 pub struct Stop {
     /// The game's own ids of the zone and the small ones that belong to it.
     areas: Vec<String>,
+    /// Whether some players have nothing to do there.
+    #[serde(default)]
+    skippable: bool,
     pub act: u8,
     pub name: String,
     /// Empty for towns.
@@ -47,6 +50,9 @@ pub struct Guide {
     shown: usize,
     #[serde(skip)]
     area: String,
+    /// Where the player was before entering a zone that is not due yet.
+    #[serde(skip)]
+    before: Option<usize>,
 }
 
 impl Guide {
@@ -74,15 +80,25 @@ impl Guide {
             // A new character.
             self.furthest = 0;
         }
+        let before = self.before.take();
+        if let Some(before) = before.filter(is_here) {
+            // It was only a look, such as for the waypoint.
+            self.furthest = before;
+        }
         let ahead = (self.furthest..STOPS.len()).find(is_here);
         let behind = (0..self.furthest.min(STOPS.len())).rev().find(is_here);
+        let due = (self.furthest + 1..STOPS.len()).find(|i| !STOPS[*i].skippable);
+        let early = |ahead: usize| due.is_some_and(|due| ahead > due);
         match (ahead, behind) {
             // Back in a zone, or in town early, before the steps for the next visit are due.
-            (Some(ahead), Some(behind)) if ahead > self.furthest + 1 => self.shown = behind,
-            (Some(ahead), _) => (self.furthest, self.shown) = (ahead, ahead),
+            (Some(ahead), Some(behind)) if early(ahead) => self.shown = behind,
+            (Some(ahead), _) => {
+                self.before = early(ahead).then_some(self.furthest);
+                (self.furthest, self.shown) = (ahead, ahead);
+            }
             (None, Some(behind)) => self.shown = behind,
             // A side area that the guide does not name.
-            (None, None) => {}
+            (None, None) => self.before = before,
         }
         true
     }
@@ -92,6 +108,7 @@ impl Guide {
         let to = if next { self.shown + 1 } else { self.shown.saturating_sub(1) };
         self.shown = to.min(STOPS.len() - 1);
         self.furthest = self.shown;
+        self.before = None;
     }
 }
 
@@ -138,6 +155,31 @@ mod tests {
         assert_eq!(guide.stop().name, "Riverbank");
         guide.shown = usize::MAX;
         assert_eq!(guide.stop().name, "Nexus of Nightmare");
+    }
+
+    fn walk(areas: &[&str]) -> &'static Stop {
+        let mut guide = Guide::default();
+        for area in areas {
+            guide.enter(area);
+        }
+        guide.stop()
+    }
+
+    #[test]
+    fn a_look_into_a_later_zone_changes_nothing() {
+        // "Enter Grim Tangle > take waypoint > return"
+        let before = walk(&["G1_1", "G1_town", "G1_2", "G1_4"]).steps[0].text.as_str();
+        let after = walk(&["G1_1", "G1_town", "G1_2", "G1_4", "G1_6", "G1_4"]);
+        assert_eq!(after.steps[0].text, before);
+        // Going on from there instead is no look.
+        assert_eq!(walk(&["G4_7", "G4_4_1", "G4_4_2"]).name, "Halls of the Dead");
+        let town = walk(&["G3_8", "G3_11", "G3_8", "G3_9", "G3_8", "G3_town"]);
+        assert_eq!(town.steps[0].text, "Talk to *Oswald*");
+    }
+
+    #[test]
+    fn passes_a_zone_only_first_characters_need() {
+        assert_eq!(walk(&["G3_7", "G3_town", "G3_8", "G3_town"]).steps[0].text, "Talk to *Oswald*");
     }
 
     #[test]

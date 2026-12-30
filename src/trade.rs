@@ -44,6 +44,8 @@ pub const EXCHANGE_CATEGORIES: [(&str, &str); 15] = [
 ];
 /// Item pictures downloaded at the same time.
 const DOWNLOADS: usize = 4;
+/// How many each of them may miss. Their items are not recognised until the app starts again.
+const SPARE: usize = 3;
 /// The site locks out for up to 30 minutes. A nonsense answer must not block, or overflow the clock.
 const MAX_WAIT: u64 = 60 * 60;
 /// The same search within this time gets the same answer, because the site counts every search.
@@ -388,7 +390,7 @@ impl Client {
                         let load = |(image, names): &(&str, Vec<String>)| {
                             client.icon(dir, image, names.clone())
                         };
-                        scope.spawn(move || part.iter().map(load).collect())
+                        scope.spawn(move || nearly_all(part.iter().map(load)))
                     })
                     .collect();
                 threads.into_iter().map(|t| t.join().expect("no panics in icon")).collect()
@@ -535,6 +537,23 @@ fn read_pictures(overview: &Value, by_name: &mut HashMap<String, String>) {
         let address = item["image"].as_str().filter(|address| address.starts_with(PICTURES))?;
         Some((item["name"].as_str()?.to_owned(), address.to_owned()))
     }));
+}
+
+/// Leaves out what failed, up to `SPARE` of them.
+fn nearly_all<T>(results: impl Iterator<Item = Result<T>>) -> Result<Vec<T>> {
+    let mut missing = 0;
+    let mut found = Vec::new();
+    for result in results {
+        match result {
+            Ok(one) => found.push(one),
+            Err(error) if missing < SPARE => {
+                missing += 1;
+                crate::log!("left out: {error:#}");
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(found)
 }
 
 /// Seconds to wait after a response. Rules look like "5:10:60" (hits:period:penalty),
@@ -844,6 +863,22 @@ mod tests {
         read_prices(&overview, "Ritual", &mut prices, &mut growth);
         let wanted = Quote { price, history: None, traded: 100.0, category: "Ritual" };
         assert_eq!(prices["Omen of Chance"], wanted);
+    }
+
+    #[test]
+    fn does_without_a_few_pictures() {
+        let load = |bad: usize| {
+            let mut asked = 0;
+            let pictures = (0..100).map(|i| {
+                asked += 1;
+                if i < bad { Err(anyhow::anyhow!("no picture {i}")) } else { Ok(i) }
+            });
+            (nearly_all(pictures).map(|found| found.len()).map_err(|e| e.to_string()), asked)
+        };
+        assert_eq!(load(0), (Ok(100), 100));
+        assert_eq!(load(SPARE), (Ok(100 - SPARE), 100));
+        // Without network each one takes a while to fail, so it gives up.
+        assert_eq!(load(100), (Err(format!("no picture {SPARE}")), SPARE + 1));
     }
 
     #[test]

@@ -692,6 +692,8 @@ impl App {
         ]
         .into_iter()
         .filter(|(other, _)| stash::ON || *other != Window::Stash)
+        // The price check shows nothing but itself.
+        .filter(|(other, _)| window != Window::Price || *other == Window::Price)
         .collect();
         let doors: Vec<_> = windows
             .iter()
@@ -719,7 +721,9 @@ impl App {
         if theme::close(ui).on_hover_text("Close (Esc closes all)").clicked() {
             self.hotkeys.hide(window);
         }
-        if theme::key(ui, "Home").on_hover_text("Open the dashboard").clicked() {
+        if window != Window::Price
+            && theme::key(ui, "Home").on_hover_text("Open the dashboard").clicked()
+        {
             self.tab = Tab::Home;
             self.hotkeys.show_dashboard(true);
         }
