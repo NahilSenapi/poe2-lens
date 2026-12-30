@@ -25,7 +25,8 @@ if ($Target -eq 'staging') {
         $name = [regex]::Escape($env:USERNAME.ToCharArray() -join $gap)
         $before = 'Users'.ToCharArray() -join $gap
         $text = $text -replace "(?<=$before$gap[\\/]$gap)$name", (@('x') * $env:USERNAME.Length -join $gap)
-        if ($text -match $name) { throw 'The exe still holds the Windows user name' }
+        # The public GitHub address may begin with the same name; anything else stops the release.
+        if ($text -match "$name(?!Senapi/poe2-lens)") { throw 'The exe still holds the Windows user name' }
     }
     [IO.File]::WriteAllBytes("$PWD/staging/$exe", $latin1.GetBytes($text))
     ./licences.ps1 staging/licences.txt
