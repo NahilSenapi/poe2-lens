@@ -18,8 +18,9 @@ To update, quit the app and start the new file. Your settings and history stay.
 
 | Press, in the game | What happens |
 |---|---|
-| Ctrl+D | Price of the item under the mouse |
-| Ctrl+Shift+D | Reads the screen once: gold (with the inventory open), XP bar, and an open ritual window |
+| Ctrl+D | Price of the item under the mouse. With the mouse off items, prices of everything that stacks in an open ritual window |
+| Click on the game | Closes the price window |
+| Ctrl+Shift+D | Reads the screen once: gold (with the inventory open) and XP bar |
 | Hold View + left stick | Price check with a controller |
 | Hold View + right stick | Reads the screen with a controller |
 | Hold View + LB | Closes the windows |
@@ -29,6 +30,8 @@ On PlayStation controllers, View is the Create or Share button and LB is L1. Hot
 **Gold and XP of each map:** on the Session page, turn on **Track gold and XP of each map by itself**. Each time you press your inventory key, the app takes one picture of the game, reads your gold and XP, and throws the picture away. Open your inventory once per map, before you leave it, for exact numbers. Not available with a controller yet; use the shortcut above.
 
 **Market:** a page on the dashboard with the divine to exalted rate, what rose and fell most in 7 days, and a search over everything on the currency exchange. Click the gem next to an item to keep it under Favourites. Prices are from poe.ninja, up to an hour old.
+
+**Maps:** a page on the dashboard with every map you played, your deaths, and averages. Time and deaths come from the game's log file, so maps played without the app show up as well, but without XP and gold. Pick your character on the Session page to count deaths.
 
 **Leveling guide:** in the campaign, a small window shows what to do in the zone you are in, and turns when you enter another. It knows the zone from the game's log file. Back and Next correct it. Drag it anywhere, or turn it off under Settings. It keeps one place for all your characters, and starts over when one enters the first zone.
 
@@ -51,6 +54,7 @@ Send the log privately rather than posting it in public.
 ## Most useful to test
 
 - Does Ctrl+D show a price, for different kinds of items?
+- Does Ctrl+D with the mouse off items list an open ritual window?
 - Are gold, XP and ritual items read correctly, at your resolution?
 - Does the time in map start and stop when it should?
 - Does the leveling guide turn to the right zone, and are its steps right?

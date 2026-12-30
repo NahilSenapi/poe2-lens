@@ -1,5 +1,6 @@
 //! Time spent per map, read from the game's own log file, and gains between readings of the screen.
 use crate::{
+    maps::Map,
     overlay::ticks,
     stash::{Stack, unix_time},
 };
@@ -15,18 +16,49 @@ use std::{
 /// How far back to look for the area the player is already in, and for the levels of characters.
 const LOOKBACK: u64 = 16 * 1024 * 1024;
 
+/// All XP a character has at each level, from the game's own files as published for patch 1.0.1 on
+/// https://exiledb.com/tools/experience. https://poe2db.tw/us/Experience has the same numbers.
+#[rustfmt::skip]
+const XP: [u32; 100] = [0, 525, 1_760, 3_781, 7_184, 12_186, 19_324, 29_377, 43_181, 61_693, 85_990, 117_506, 157_384, 207_736, 269_997, 346_462, 439_268, 551_295, 685_171, 843_709, 1_030_734, 1_249_629, 1_504_995, 1_800_847, 2_142_652, 2_535_122, 2_984_677, 3_496_798, 4_080_655, 4_742_836, 5_490_247, 6_334_393, 7_283_446, 8_348_398, 9_541_110, 10_874_351, 12_361_842, 14_018_289, 15_859_432, 17_905_634, 20_171_471, 22_679_999, 25_456_123, 28_517_857, 31_897_771, 35_621_447, 39_721_017, 44_225_461, 49_176_560, 54_607_467, 60_565_335, 67_094_245, 74_247_659, 82_075_627, 90_631_041, 99_984_974, 110_197_515, 121_340_161, 133_497_202, 146_749_362, 161_191_120, 176_922_628, 194_049_893, 212_684_946, 232_956_711, 255_001_620, 278_952_403, 304_972_236, 333_233_648, 363_906_163, 397_194_041, 433_312_945, 472_476_370, 514_937_180, 560_961_898, 610_815_862, 664_824_416, 723_298_169, 786_612_664, 855_129_128, 929_261_318, 1_009_443_795, 1_096_169_525, 1_189_918_242, 1_291_270_350, 1_400_795_257, 1_519_130_326, 1_646_943_474, 1_784_977_296, 1_934_009_687, 2_094_900_291, 2_268_549_086, 2_455_921_256, 2_658_074_992, 2_876_116_901, 3_111_280_300, 3_364_828_162, 3_638_186_694, 3_932_818_530, 4_250_334_444];
+
+/// All XP of a character at a level, where 90.5 is half of the XP bar at level 90.
+fn total_xp(level: f64) -> f64 {
+    let level = level.clamp(1.0, 100.0);
+    let index = level as usize - 1;
+    let start = f64::from(XP[index]);
+    let next = XP.get(index + 1).map_or(start, |next| f64::from(*next));
+    start + (next - start) * level.fract()
+}
+
+/// An area as the game's log tells it. Unlike runs, these outlast `Session::reset`.
+struct Visit {
+    area: String,
+    seed: String,
+    name: String,
+    level: u32,
+    /// Local time in seconds since 1970.
+    entered: u64,
+    left: u64,
+    time: Duration,
+    /// By character, party members included.
+    deaths: HashMap<String, u32>,
+}
+
 pub struct Run {
     area: String,
     seed: String,
     pub name: String,
     pub level: u32,
     time: Duration,
+    /// In levels.
     pub xp: Option<Share>,
+    /// The same in XP points, if the character's level is known.
+    pub points: Option<Share>,
     pub gold: Option<Share>,
 }
 
 /// What a map gave.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Share {
     pub amount: f64,
     /// Several maps were run between two readings, so this is a guess by time spent.
@@ -185,6 +217,11 @@ pub struct Session {
     runs: Vec<Run>,
     /// Index of the run the player is in, and the log time they entered.
     current: Option<(usize, u32)>,
+    /// The time of the last line in the log.
+    last: u32,
+    /// Everything the log told, and the one the player is in.
+    visits: Vec<Visit>,
+    visit: Option<usize>,
     pub started: Instant,
     started_at: u64,
     profit: Profit,
@@ -211,6 +248,9 @@ impl Session {
             area: None,
             runs: Vec::new(),
             current: None,
+            last: 0,
+            visits: Vec::new(),
+            visit: None,
             started: Instant::now(),
             started_at: unix_time(),
             profit: Profit::default(),
@@ -237,7 +277,7 @@ impl Session {
         let current = self.current.map(|(i, since)| (self.runs.swap_remove(i), since));
         self.runs.clear();
         self.current = current.map(|(run, since)| {
-            self.runs.push(Run { time: Duration::ZERO, xp: None, gold: None, ..run });
+            self.runs.push(Run { time: Duration::ZERO, xp: None, points: None, gold: None, ..run });
             (0, since)
         });
         self.started = Instant::now();
@@ -304,13 +344,14 @@ impl Session {
     }
 
     /// Adds what was read from the screen: the gold owned and how full the XP bar is, 0 to 1.
-    /// `player` is the name of the player's character, empty if unknown.
+    /// `player` is the name of the player's character, empty if unknown, and `level` its level or 0.
     pub fn record(
         &mut self,
         at: Instant,
         gold: Option<u64>,
         xp: Option<f64>,
         player: &str,
+        level: u32,
         now: u32,
     ) {
         let mut times: Vec<_> = self.runs(now).map(|(_, time, _)| time).collect();
@@ -336,7 +377,20 @@ impl Session {
             }
             self.level_ups.clear();
             if self.xp.is_some() {
+                if level > 0 {
+                    // From readings before the level was known.
+                    let whole = total_xp(f64::from(level + 1)) - total_xp(f64::from(level));
+                    for run in self.runs.iter_mut().filter(|run| run.points.is_none()) {
+                        let points = |xp: Share| Share { amount: xp.amount * whole, guess: true };
+                        run.points = run.xp.map(points);
+                    }
+                }
                 divide(&mut self.runs, &times, &self.xp_times, gained, |run| &mut run.xp);
+                if level > 0 {
+                    let at = f64::from(level) + xp;
+                    let points = total_xp(at) - total_xp(at - gained);
+                    divide(&mut self.runs, &times, &self.xp_times, points, |run| &mut run.points);
+                }
             }
             self.xp_times = times;
             Gain::record(&mut self.xp, at, before + gained);
@@ -370,24 +424,27 @@ impl Session {
     }
 
     fn apply(&mut self, line: &str) {
-        // The game started again. How long the player stayed before it last closed is not known.
+        // The game started again. The player stayed at least until the last thing it logged.
         if line.ends_with("***** LOG FILE OPENING *****") {
-            self.current = None;
+            self.leave(self.last);
             self.area = None;
             return;
         }
         // "2025/09/11 18:24:17 167845515 2caa1afc [DEBUG Client 438888] Generating level 16 ..."
         let Some((head, message)) = line.split_once("] ") else { return };
         let Some(time) = head.split(' ').nth(2).and_then(|t| t.parse().ok()) else { return };
+        self.last = time;
 
         if let Some(rest) = message.strip_prefix("Generating level ") {
             self.leave(time);
+            let at = local_seconds(head).unwrap_or_default();
             let mut parts = rest.split(' ');
             let level = parts.next().and_then(|l| l.parse().ok()).unwrap_or(0);
             let area = parts.nth(1).unwrap_or_default().trim_matches('"');
             let seed = parts.next_back().unwrap_or_default();
             self.area = Some(area.to_owned());
-            if area.ends_with("_town") || area.starts_with("Hideout") {
+            // "G1_town", but "G_Endgame_Town".
+            if area.to_ascii_lowercase().ends_with("_town") || area.starts_with("Hideout") {
                 return;
             }
             let same = self.runs.iter().position(|r| r.area == area && r.seed == seed);
@@ -402,11 +459,28 @@ impl Session {
                     level,
                     time: Duration::ZERO,
                     xp: None,
+                    points: None,
                     gold: None,
                 });
                 self.runs.len() - 1
             });
             self.current = Some((index, time));
+            let same = self.visits.iter().position(|v| v.area == area && v.seed == seed);
+            let index = same.unwrap_or_else(|| {
+                self.visits.push(Visit {
+                    area: area.to_owned(),
+                    seed: seed.to_owned(),
+                    name: area.to_owned(),
+                    level,
+                    entered: at,
+                    left: at,
+                    time: Duration::ZERO,
+                    deaths: HashMap::new(),
+                });
+                self.visits.len() - 1
+            });
+            self.visits[index].left = at;
+            self.visit = Some(index);
         } else if let Some(name) = message.strip_prefix("[SCENE] Set Source [") {
             match name.trim_end().trim_end_matches(']') {
                 "(null)" => {}
@@ -419,7 +493,17 @@ impl Session {
                     if let Some((index, _)) = self.current {
                         self.runs[index].name = name.to_owned();
                     }
+                    if let Some(index) = self.visit {
+                        self.visits[index].name = name.to_owned();
+                    }
                 }
+            }
+        } else if let Some(name) = message
+            .strip_prefix(": ")
+            .and_then(|text| text.trim_end().strip_suffix(" has been slain."))
+        {
+            if let Some(index) = self.visit {
+                *self.visits[index].deaths.entry(name.to_owned()).or_default() += 1;
             }
         } else if let Some((who, level)) =
             message.strip_prefix(": ").and_then(|text| text.split_once(" is now level "))
@@ -433,8 +517,45 @@ impl Session {
 
     fn leave(&mut self, now: u32) {
         if let Some((index, since)) = self.current.take() {
-            self.runs[index].time += elapsed(since, now);
+            let time = elapsed(since, now);
+            self.runs[index].time += time;
+            if let Some(index) = self.visit.take() {
+                let visit = &mut self.visits[index];
+                visit.time += time;
+                // Until now this was when the player entered it last.
+                visit.left += time.as_secs();
+            }
         }
+    }
+
+    /// All areas in the log except the campaign, for the history. `player` is as in `record`, `now`
+    /// as in `runs`.
+    pub fn played(&self, player: &str, now: u32) -> Vec<Map> {
+        let runs: HashMap<_, _> =
+            self.runs.iter().map(|run| ((&run.area, &run.seed), run)).collect();
+        let visits = self.visits.iter().enumerate();
+        visits
+            .filter(|(_, visit)| !crate::guide::in_campaign(&visit.area))
+            .map(|(i, visit)| {
+                let running = self.current.filter(|_| self.visit == Some(i));
+                let running = running.map_or(Duration::ZERO, |(_, since)| elapsed(since, now));
+                let run = runs.get(&(&visit.area, &visit.seed));
+                Map {
+                    area: visit.area.clone(),
+                    seed: visit.seed.clone(),
+                    name: visit.name.clone(),
+                    level: visit.level,
+                    entered: visit.entered,
+                    left: visit.left + running.as_secs(),
+                    seconds: (visit.time + running).as_secs(),
+                    deaths: (!player.is_empty())
+                        .then(|| visit.deaths.get(player).copied().unwrap_or(0)),
+                    xp: run.and_then(|run| run.points),
+                    gold: run.and_then(|run| run.gold),
+                    ..Map::default()
+                }
+            })
+            .collect()
     }
 
     /// Runs with their time so far and their share of the profit, newest first.
@@ -469,9 +590,26 @@ pub fn xp_share(player: u32, area: u32) -> (f64, f64) {
     (measured.min(first_game), measured.max(first_game))
 }
 
-/// Log times are milliseconds since Windows started, and wrap around after 49 days.
+/// Turns the start of a log line, "2025/09/11 18:24:17 ...", into seconds since 1970.
+fn local_seconds(head: &str) -> Option<u64> {
+    let mut parts = head.split(['/', ' ', ':']).map(|part| part.parse::<u64>().ok());
+    let mut next = || parts.next().flatten();
+    let (year, month, day) = (next()?, next()?, next()?);
+    let (hour, minute, second) = (next()?, next()?, next()?);
+    if year < 1970 || !(1..=12).contains(&month) {
+        return None;
+    }
+    // Years that start in March have their leap day last.
+    let (year, month) = if month < 3 { (year - 1, month + 9) } else { (year, month - 3) };
+    let days = year * 365 + year / 4 - year / 100 + year / 400 + (month * 153 + 2) / 5 + day;
+    Some((days - 719_469) * 24 * 60 * 60 + hour * 3600 + minute * 60 + second)
+}
+
+/// Log times are milliseconds since Windows started, and wrap around after 49 days. Lines can also be
+/// a moment out of order, which is no time at all.
 fn elapsed(from: u32, to: u32) -> Duration {
-    Duration::from_millis(to.wrapping_sub(from).into())
+    let millis = to.wrapping_sub(from);
+    Duration::from_millis(if millis > u32::MAX / 2 { 0 } else { millis.into() })
 }
 
 #[cfg(test)]
@@ -518,9 +656,34 @@ mod tests {
     fn stops_the_clock_when_the_game_was_closed_in_a_map() {
         let s = session(&[
             r#"2026/04/26 09:00:00 1000 2caa22d2 [DEBUG Client 1] Generating level 79 area "MapBluff" with seed 7"#,
+            "2026/04/26 09:05:00 301000 2caa22d2 [INFO Client 1] : Hero has been slain.",
             "2026/04/27 09:28:47 ***** LOG FILE OPENING *****",
         ]);
-        assert_eq!(times(&s, 90_000_000), [("MapBluff".into(), 0)]);
+        // Up to the last thing the game logged.
+        assert_eq!(times(&s, 90_000_000), [("MapBluff".into(), 300)]);
+        assert_eq!(s.played("", 90_000_000)[0].seconds, 300);
+    }
+
+    #[test]
+    fn takes_no_town_for_a_map() {
+        let s = session(&[
+            r#"2026/04/26 09:00:00 1000 x [DEBUG Client 1] Generating level 65 area "G_Endgame_Town" with seed 1"#,
+            r#"2026/04/26 09:01:00 61000 x [DEBUG Client 1] Generating level 65 area "G1_town" with seed 1"#,
+        ]);
+        assert!(!s.begun() && s.played("", 99_000).is_empty());
+    }
+
+    #[test]
+    fn counts_xp_gained_before_the_level_was_known() {
+        let mut s = session(&[
+            r#"2026/04/26 09:00:00 0 x [DEBUG Client 1] Generating level 79 area "MapBluff" with seed 7"#,
+        ]);
+        for (xp, level, now) in [(0.1, 0, 20_000), (0.4, 0, 40_000), (0.45, 80, 60_000)] {
+            s.record(Instant::now(), None, Some(xp), "Hero", level, now);
+        }
+        let points = s.runs(60_000).next().unwrap().0.points.unwrap().amount;
+        let wanted = (total_xp(81.0) - total_xp(80.0)) * 0.35;
+        assert!((points / wanted - 1.0).abs() < 1e-6, "{points} {wanted}");
     }
 
     #[test]
@@ -555,13 +718,13 @@ mod tests {
         let mut s = session(&[]);
         let start = Instant::now();
         let minutes = |m: u64| start + Duration::from_secs(m * 60);
-        s.record(start, Some(1000), Some(0.5), "", 0);
+        s.record(start, Some(1000), Some(0.5), "", 0, 0);
         assert_eq!(s.gold.unwrap().per_hour(), None);
         // Dying costs XP.
-        s.record(minutes(10), None, Some(0.4), "", 0);
+        s.record(minutes(10), None, Some(0.4), "", 0, 0);
         assert!((s.xp.unwrap().total() + 0.1).abs() < 1e-9);
         s.apply("2026/04/26 09:00:00 1 x [INFO Client 1] : Hero (Witch) is now level 80");
-        s.record(minutes(30), Some(4000), Some(0.25), "", 0);
+        s.record(minutes(30), Some(4000), Some(0.25), "", 0, 0);
         assert!((s.xp.unwrap().total() - 0.75).abs() < 1e-9);
         assert!((s.xp.unwrap().per_hour().unwrap() - 1.5).abs() < 1e-9);
         assert_eq!(s.gold.unwrap().per_hour(), Some(6000.0));
@@ -579,16 +742,16 @@ mod tests {
         };
         // From before the first reading, so not a gain.
         level_up(&mut s, "Hero", 79);
-        s.record(Instant::now(), None, Some(0.2), "Hero", 0);
+        s.record(Instant::now(), None, Some(0.2), "Hero", 0, 0);
         assert_eq!(s.xp.unwrap().total(), 0.0);
         level_up(&mut s, "Hero", 80);
         level_up(&mut s, "Friend", 90);
         level_up(&mut s, "Friend", 91);
-        s.record(Instant::now(), None, Some(0.3), "Hero", 0);
+        s.record(Instant::now(), None, Some(0.3), "Hero", 0, 0);
         assert!((s.xp.unwrap().total() - 1.1).abs() < 1e-9);
         // A death while a friend gains a level.
         level_up(&mut s, "Friend", 92);
-        s.record(Instant::now(), None, Some(0.2), "Hero", 0);
+        s.record(Instant::now(), None, Some(0.2), "Hero", 0, 0);
         assert!((s.xp.unwrap().total() - 1.0).abs() < 1e-9);
         s.reset();
         assert_eq!(s.levels, BTreeMap::from([("Friend".into(), 92), ("Hero".into(), 80)]));
@@ -646,6 +809,62 @@ mod tests {
     }
 
     #[test]
+    fn tells_what_was_played() {
+        let mut s = session(&[
+            r#"2026/04/26 09:00:00 1000 x [DEBUG Client 1] Generating level 1 area "G1_1" with seed 5"#,
+            r#"2026/04/26 09:00:10 11000 x [DEBUG Client 1] Generating level 79 area "MapBluff" with seed 7"#,
+            "2026/04/26 09:00:11 12000 x [INFO Client 1] [SCENE] Set Source [Bluff]",
+            "2026/04/26 09:00:20 21000 x [INFO Client 1] : Hero has been slain.",
+            "2026/04/26 09:00:20 21000 x [INFO Client 1] : Friend has been slain.",
+            "2026/04/26 09:00:20 21000 x [INFO Client 1] #Fake: Hero has been slain.",
+            r#"2026/04/26 09:01:10 71000 x [DEBUG Client 1] Generating level 65 area "HideoutFelled" with seed 1"#,
+            "2026/04/26 09:01:20 81000 x [INFO Client 1] : Hero has been slain.",
+        ]);
+        let facts = |s: &Session, player| {
+            let played = s.played(player, 191_000);
+            assert_eq!((played.len(), played[0].name.as_str()), (1, "Bluff"));
+            (played[0].seconds, played[0].left - played[0].entered, played[0].deaths)
+        };
+        assert_eq!(facts(&s, "Hero"), (60, 60, Some(1)));
+        assert_eq!(facts(&s, ""), (60, 60, None));
+        // Going back in continues it, and a new session does not cut it short.
+        s.apply(r#"2026/04/26 09:02:10 131000 x [DEBUG Client 1] Generating level 79 area "MapBluff" with seed 7"#);
+        s.reset();
+        assert_eq!(facts(&s, "Hero"), (120, 180, Some(1)));
+        s.apply(r#"2026/04/26 09:03:10 191000 x [DEBUG Client 1] Generating level 65 area "HideoutFelled" with seed 1"#);
+        assert_eq!(facts(&s, "Hero"), (120, 180, Some(1)));
+    }
+
+    #[test]
+    fn knows_the_date() {
+        let day = 24 * 60 * 60;
+        assert_eq!(local_seconds("1970/01/01 00:00:00 1 x"), Some(0));
+        assert_eq!(local_seconds("2024/02/29 00:00:01 1 x"), Some(19_782 * day + 1));
+        assert_eq!(local_seconds("2024/03/01 01:02:03 1 x"), Some(19_783 * day + 3723));
+        assert_eq!(local_seconds("no date"), None);
+    }
+
+    #[test]
+    fn turns_levels_into_xp() {
+        let mut s = session(&[
+            r#"2026/04/26 09:00:00 0 x [DEBUG Client 1] Generating level 79 area "MapA" with seed 1"#,
+        ]);
+        let read = |s: &mut Session, xp, level, at| {
+            s.record(Instant::now(), None, Some(xp), "Hero", level, at);
+            s.runs[0].points.map(|share| share.amount.round())
+        };
+        assert_eq!(read(&mut s, 0.5, 90, 100_000), None);
+        // Level 90 takes 160,890,604 XP.
+        assert_eq!(read(&mut s, 0.75, 90, 200_000), Some(40_222_651.0));
+        s.apply("2026/04/26 09:00:00 1 x [INFO Client 1] : Hero (Witch) is now level 91");
+        // The last quarter of level 90 and a fifth of level 91, which takes 173,648,795.
+        assert_eq!(read(&mut s, 0.2, 91, 300_000), Some(80_445_302.0 + 34_729_759.0));
+        // Dying costs XP.
+        assert_eq!(read(&mut s, 0.0, 91, 400_000), Some(80_445_302.0));
+        assert_eq!((total_xp(100.0), total_xp(100.9)), (4_250_334_444.0, 4_250_334_444.0));
+    }
+
+    #[test]
     fn survives_tick_wraparound() {
         assert_eq!(elapsed(u32::MAX - 999, 1000), Duration::from_secs(2));
     }
@@ -683,14 +902,14 @@ mod tests {
         let mut s = session(&[&enter("HideoutFelled", 0)]);
         let earlier = s.started.checked_sub(60 * minute).unwrap();
         s.started = earlier;
-        s.record(earlier, Some(5000), None, "", 0);
-        s.record(earlier + minute, Some(1000), None, "", 0);
+        s.record(earlier, Some(5000), None, "", 0, 0);
+        s.record(earlier + minute, Some(1000), None, "", 0, 0);
         assert!(!s.begun());
         // Entered 2 minutes ago, but only read now.
         s.apply(&enter("MapA", ticks().wrapping_sub(120_000)));
         assert!(s.begun());
         assert_eq!(s.started.elapsed().as_secs() / 10, 12);
-        s.record(Instant::now(), Some(1500), None, "", ticks());
+        s.record(Instant::now(), Some(1500), None, "", 0, ticks());
         let gold = s.gold.unwrap();
         assert_eq!((gold.total(), gold.per_hour().unwrap().round() / 100.0), (500.0, 150.0));
         // The next map belongs to the same session.
@@ -707,7 +926,7 @@ mod tests {
         };
         let mut s = session(&[&enter("MapA", 1, 0)]);
         let read = |s: &mut Session, gold, xp, at| {
-            s.record(Instant::now(), Some(gold), Some(xp), "", at);
+            s.record(Instant::now(), Some(gold), Some(xp), "", 0, at);
         };
         let gains = |s: &Session| -> Vec<_> {
             let share = |share: Option<Share>| share.map(|s| (s.amount.round() as i64, s.guess));

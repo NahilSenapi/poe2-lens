@@ -9,13 +9,14 @@ PoE2 Lens, a Path of Exile 2 overlay in Rust: fast, clean, responsive, and light
 | Feature | State |
 |---|---|
 | Price check, including runes, expedition items and omens | Done, one hovered item at a time |
-| Price of a whole ritual window at once | Done for everything that stacks; equipment needs Ctrl+D |
+| Price of a whole ritual window at once | Done for everything that stacks, with the price-check key while the mouse is off items; equipment must be hovered |
 | Session tracker: time in map | Done |
 | Session tracker: XP and gold per hour, and per map | Done, by reading the screen |
 | Stash tracker | Done by reading the screen, but switched off by the owner on 2026-12-30 until GGG releases a stash API for Path of Exile 2. `stash::ON` in `src/stash.rs` brings back everything, profit included |
 | League tab (castles) and XP penalty | Done |
 | Separate movable windows, pinned tracker, dashboard | Done |
 | Leveling guide that follows the zones | Done, never tried in the real game |
+| Maps page: every map across sessions, averages, deaths | Done |
 | Market page: rate, favourites, rising and falling, search | Done |
 | Profit per map, session history, deadly waystone mods, price trends, settings | Done |
 
@@ -43,7 +44,10 @@ PoE2 Lens, a Path of Exile 2 overlay in Rust: fast, clean, responsive, and light
 - **Sessions** start with the first map and end when the game closes (owner's request, 2026-12-30). "Start new session" outside a map waits for the next one.
 - **Session time:** read from `Client.txt` once a second, only while the tracker or a session page is on screen, and by the leveling guide. Going back into the same map (same area and seed) continues its timer.
 - **Leveling guide** (owner's request, after XileHUD, whose GPL code and data must not be used): `assets/guide.json` is made from domistae/poe2-leveling, with zone ids from Lailloken/Exile-UI, both MIT. League-only steps were left out. The zone comes from "Generating level" lines in `Client.txt`, looked at every 2 seconds while the game is in front. Zones come up more than once, so `Guide::enter` only moves on to the next stop or to a zone not seen before; otherwise it shows the earlier visit. The guide's text was not checked against the game.
+- **Maps page** (owner's request, after PoE Overlay II): `maps.json` keeps each area by id and seed. The session tells the same visits again and again, so `Maps::merge` must stay repeatable; `settle` marks what earlier sessions read. Averages count areas named "Map" plus a capital letter, with a minute in them. Nine map times from the owner's log were the same to the second as in PoE Overlay II. Deaths are kept for the chosen character only, and no names are saved.
+- **Hidden windows draw themselves** at the start and when events arrive. Anything that loads by itself must ask `Hotkeys::is_shown` first.
 - **Market page** (owner's request, after PoE Overlay II): on the dashboard, because the windows over the game cannot have a search box. Items with under 100 divine traded are left out of rising and falling (`MIN_TRADED` in `src/market.rs`), or single sales fill the lists: +275% for an item with 1 divine traded. The number is a first guess. It loads only while the dashboard is on screen.
+- **Market pictures** come from poe.ninja, whose price answers hold an address for every item. The trade site's own list lacks the lineage support gems (605 of 694 items). Each is downloaded once, when its row is first on screen, into `icons`.
 - **Adding a window:** put it last in `Window::ALL`. Saved places are a list in that order.
 - **Focus:** the windows over the game never take focus from the game. This means it cannot have text fields, so everything is a click.
 - **Hotkeys:** registered only while the game is in front, so Ctrl+D keeps working in other apps. Ctrl+D was chosen because other PoE 2 price checkers use it.
@@ -52,8 +56,10 @@ PoE2 Lens, a Path of Exile 2 overlay in Rust: fast, clean, responsive, and light
 
 ## Screen reading
 
-The official API offers none of this for PoE 2 (see above), so Ctrl+Shift+D takes one picture of the game and `src/scan.rs` reads it. One press, one picture: never poll. The picture is not saved or sent anywhere.
+The official API offers none of this for PoE 2 (see above), so Ctrl+Shift+D (gold and XP) and Ctrl+D with the mouse off items (ritual window) take one picture of the game and `src/scan.rs` reads it. One press, one picture: never poll. The picture is not saved or sent anywhere.
 
+- **A click on the game closes the price window** (owner's wish). The hotkey thread looks at the mouse buttons only while that window is open, and never holds the click back.
+- **Ritual prices have no key of their own** (owner's choice). GGG's rule: "Reading from the screen or clipboard may only be performed once per manual key press." So Ctrl+D looks at the screen only if the game copied nothing, and then the clipboard is not read. On an item in the ritual window it prices just that item.
 - **Tracking by itself** (owner's request, after PoE Overlay II): GGG's rule is one reading per manual key press while the user is aware of it, so a timer or a map change must never trigger one. The player's own inventory key does (`Event::Inventory`), half a second after the press. That this counts is our reading of the rule, not GGG's word. Hence off by default, with the explanation next to the switch. Overwolf offers its apps gold and XP directly (`character_gold`, `character_exp`), which is probably how PoE Overlay II does it; this app cannot use that.
 - Gold is only believed there if the title "Inventory" is on screen, because gold on the ground looks the same. Less gold than before was spent and counts for no map. Gains are divided by time in the maps since the last reading; under 10 seconds in a map is walking out.
 

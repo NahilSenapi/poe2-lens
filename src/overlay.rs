@@ -86,8 +86,10 @@ pub enum Event {
     Closed,
     /// The player stopped playing for a while, so the dashboard opens.
     Idle,
-    /// The hotkey was pressed; `None` if the game copied nothing.
-    Copied(Option<String>),
+    /// The hotkey was pressed with the mouse on an item; empty if its text cannot be read.
+    Copied(String),
+    /// The hotkey was pressed and the game copied nothing; this is what it showed instead.
+    Nothing(anyhow::Result<Picture>),
     /// The other hotkey was pressed; this is what the game showed.
     Pictured(anyhow::Result<Picture>),
     /// The player pressed the inventory key; the same, for gold and XP only.
@@ -230,9 +232,11 @@ impl Hotkeys {
         self.post(WM_HIDE, window as usize, 0);
     }
 
-    /// Whether the dashboard is neither hidden nor minimised.
-    pub fn dashboard_shown(&self) -> bool {
-        let window = self.dashboard as HWND;
+    /// Whether a window, or the dashboard for `None`, is neither hidden nor minimised. Hidden ones
+    /// are drawn now and then too.
+    pub fn is_shown(&self, window: Option<Window>) -> bool {
+        let window =
+            window.map_or(self.dashboard, |w| lock(&self.shared).handles[w as usize]) as HWND;
         // SAFETY: no pointers; the window lives as long as the process.
         unsafe { IsWindowVisible(window) != 0 && IsIconic(window) == 0 }
     }
@@ -628,6 +632,8 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
     let mut esc = false;
     let mut pad_timer = 0;
     let mut inventory_timer = 0;
+    let mut click_timer = 0;
+    let (mut left_down, mut right_down) = (true, true);
     // A key that is down already was pressed before.
     let mut inventory_down = true;
     let mut inventory_due: Option<u32> = None;
@@ -729,11 +735,10 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
                 WM_TIMER if inventory_timer != 0 && msg.wParam == inventory_timer => {
                     let Some(key) = config().inventory else { continue };
                     let held = |key: u16| GetAsyncKeyState(i32::from(key));
-                    let state = held(key);
-                    // The lowest bit tells of a press that is over already.
-                    let pressed = !inventory_down && state != 0;
-                    inventory_down = state < 0;
-                    if pressed && held(VK_CONTROL) >= 0 && held(VK_MENU) >= 0 {
+                    if pressed(&mut inventory_down, held(key))
+                        && held(VK_CONTROL) >= 0
+                        && held(VK_MENU) >= 0
+                    {
                         inventory_due.get_or_insert(ticks().wrapping_add(INVENTORY_DELAY));
                     }
                     let due = |at: &mut u32| ticks().wrapping_sub(*at) < u32::MAX / 2;
@@ -742,6 +747,16 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
                         && is_game(GetForegroundWindow())
                     {
                         on_event(Event::Inventory(take_picture(game, covers_inventory)));
+                    }
+                }
+                // A click on the game is done with the price. The game gets the click as always.
+                WM_TIMER if click_timer != 0 && msg.wParam == click_timer => {
+                    let state = |key: u16| GetAsyncKeyState(i32::from(key));
+                    let left = pressed(&mut left_down, state(VK_LBUTTON));
+                    let right = pressed(&mut right_down, state(VK_RBUTTON));
+                    let (x, y) = cursor();
+                    if (left || right) && !is_own(WindowFromPoint(POINT { x, y })) {
+                        hide(shared, Window::Price);
                     }
                 }
                 WM_TIMER if pad_timer != 0 && msg.wParam == pad_timer => {
@@ -850,7 +865,12 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
                         if msg.wParam == HOTKEY_READ as WPARAM {
                             on_event(Event::Pictured(take_picture(game, |_, _| true)));
                         } else {
-                            on_event(Event::Copied(copy_hovered_item()));
+                            // GGG allows one reading of the clipboard or the screen per key press,
+                            // so never both.
+                            on_event(match copy_hovered_item() {
+                                Some(text) => Event::Copied(text),
+                                None => Event::Nothing(take_picture(game, |_, _| true)),
+                            });
                             present(Window::Price, game, second, None);
                         }
                     }
@@ -926,6 +946,14 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
                 KillTimer(null_mut(), inventory_timer);
                 inventory_timer = 0;
             }
+            let watch = in_game && is_open(&Window::Price);
+            if watch && click_timer == 0 {
+                (left_down, right_down) = (true, true);
+                click_timer = SetTimer(null_mut(), 0, PAD_TICK, None);
+            } else if !watch && click_timer != 0 {
+                KillTimer(null_mut(), click_timer);
+                click_timer = 0;
+            }
             // Esc belongs to the game unless there is a window to close.
             let closable = |window: &Window| !window.stays() && is_open(window);
             let wanted = away.is_some() || in_game && Window::ALL.iter().any(closable);
@@ -937,6 +965,15 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
             }
         }
     }
+}
+
+/// Whether a key went down since the last look, from what `GetAsyncKeyState` says. `down` is whether
+/// it was then.
+fn pressed(down: &mut bool, state: i16) -> bool {
+    // The lowest bit tells of a press that is over already.
+    let pressed = !*down && state != 0;
+    *down = state < 0;
+    pressed
 }
 
 /// Whether a window is over the inventory on the right or the XP bar at the bottom.
@@ -1213,7 +1250,8 @@ fn default_place(
     (x, (game.top + game.bottom - height) / 2)
 }
 
-/// Presses Ctrl+C once, the game's own "copy item under cursor".
+/// Presses Ctrl+C once, the game's own "copy item under cursor". `None` if nothing was copied, and
+/// then the clipboard was not read.
 fn copy_hovered_item() -> Option<String> {
     // SAFETY: the inputs array outlives the call and its size is passed along.
     let before = unsafe {
@@ -1236,7 +1274,7 @@ fn copy_hovered_item() -> Option<String> {
             if let Err(error) = &text {
                 crate::log!("copied something, but cannot read it: {error}");
             }
-            return text.ok();
+            return Some(text.unwrap_or_default());
         }
     }
     crate::log!("the game copied nothing within half a second");
@@ -1277,6 +1315,17 @@ mod tests {
         assert_eq!(pad_hotkey(pad, u16::MAX, hold | check), None);
         assert_eq!(pad_hotkey(Pad { hold: 0, ..pad }, 0, check), None);
         assert_eq!((stick(0), stick(-7000), stick(32767), stick(i16::MIN)), (0.0, 0.0, 1.0, -1.0));
+    }
+
+    #[test]
+    fn notices_each_press_once() {
+        let (up, down, tapped) = (0, i16::MIN, 1);
+        let mut held = true;
+        // What was down or tapped before is no new press.
+        let states = [down, down, up, down, down, up, tapped, up].map(|s| pressed(&mut held, s));
+        assert_eq!(states, [false, false, false, true, false, false, true, false]);
+        let mut held = true;
+        assert!(!pressed(&mut held, tapped));
     }
 
     #[test]

@@ -5,8 +5,10 @@ mod guide;
 mod item;
 #[macro_use]
 mod log;
+mod maps;
 mod market;
 mod overlay;
+mod pictures;
 mod playstation;
 mod scan;
 mod screen;
@@ -20,8 +22,10 @@ use anyhow::Context;
 use castles::Castle;
 use eframe::egui::{self, Align, Color32, Frame, Layout, RichText, vec2};
 use item::{Db, Item};
+use maps::Maps;
 use market::Market;
 use overlay::Window;
+use pictures::Pictures;
 use screen::Picture;
 use session::{Gain, Session, Summary};
 use settings::{Controller, Hotkey, Pad, Settings, Side};
@@ -58,6 +62,8 @@ enum Event {
     /// Carries the number of the search it answers, so late answers can be dropped.
     Found(u64, anyhow::Result<Answer>),
     Read(Reading),
+    /// Carries a search number as well. `None` if no ritual window is open.
+    Ritual(u64, anyhow::Result<Option<Vec<Stack>>>),
     /// Gold and XP, read because the player opened the inventory.
     Tracked {
         taken: Instant,
@@ -66,8 +72,8 @@ enum Event {
     },
     /// Carries the league. `None` if it has no castles.
     Castles(String, anyhow::Result<Option<Vec<Castle>>>),
-    /// Carries the league, its exchange prices, and when they were loaded.
-    Prices(String, anyhow::Result<(HashMap<String, Quote>, Instant)>),
+    /// Carries the league.
+    Prices(String, anyhow::Result<trade::Prices>),
     /// The newest version, `None` if GitHub shows none.
     Update(anyhow::Result<Option<String>>),
 }
@@ -80,7 +86,6 @@ struct Reading {
     xp: Option<f64>,
     /// The tab's name and contents.
     stash: Option<(&'static str, Vec<Stack>)>,
-    ritual: Option<Vec<Stack>>,
     error: Option<anyhow::Error>,
 }
 
@@ -96,6 +101,11 @@ enum Request {
     Read {
         league: String,
         taken: Instant,
+        picture: Picture,
+    },
+    Ritual {
+        number: u64,
+        league: String,
         picture: Picture,
     },
     /// Only gold and XP.
@@ -120,13 +130,17 @@ enum Update {
     Done(anyhow::Result<Option<String>>),
 }
 
+const NOTHING_TO_PRICE: &str = "The mouse is not on an item, and no ritual window is open. Items on the ground must be picked up first.";
+const GUESSED: &str = "~ Several maps were run between two readings, so this is divided by time.";
+
 /// The dashboard's pages, as listed in its menu.
-const PAGES: [(Tab, &str); 9] = [
+const PAGES: [(Tab, &str); 10] = [
     (Tab::Home, "Home"),
     (Tab::Price, "Price check"),
     (Tab::Market, "Market"),
     (Tab::Stash, "Stash"),
     (Tab::Session, "Session"),
+    (Tab::Maps, "Maps"),
     (Tab::Guide, "Leveling guide"),
     (Tab::League, "League"),
     (Tab::Settings, "Settings"),
@@ -149,6 +163,7 @@ enum Tab {
     Market,
     Stash,
     Session,
+    Maps,
     Guide,
     League,
     Settings,
@@ -187,6 +202,9 @@ struct App {
     /// How far the controller scrolled each window since it was last drawn; the dashboard is last.
     scroll: [f32; Window::ALL.len() + 1],
     history: Vec<Summary>,
+    maps: Maps,
+    /// How many days the Maps page shows, `None` for all.
+    maps_days: Option<i64>,
     tracker: Tracker,
     worth: stash::Worth,
     /// The tab the last reading replaced: its name and what it held.
@@ -203,7 +221,7 @@ struct App {
     load_error: Option<String>,
     copied: Option<String>,
     item: Option<Item>,
-    notice: Option<&'static str>,
+    notice: Option<String>,
     tolerance: f64,
     search: Search,
     search_number: u64,
@@ -212,6 +230,7 @@ struct App {
     /// The answer to that. `None` while waiting for it.
     castles: Option<anyhow::Result<Option<Vec<Castle>>>>,
     market: Market,
+    pictures: Pictures,
     update: Update,
 }
 
@@ -259,6 +278,7 @@ impl App {
                     Request::Load => "load trade data",
                     Request::Search { .. } => "price check",
                     Request::Read { .. } => "read picture",
+                    Request::Ritual { .. } => "read ritual window",
                     Request::Track { .. } => "read inventory",
                     Request::Castles(_) => "load castles",
                     Request::Prices(_) => "load prices",
@@ -272,6 +292,9 @@ impl App {
                     }
                     Request::Read { league, taken, picture } => {
                         Event::Read(read_picture(&mut client, league, taken, &picture))
+                    }
+                    Request::Ritual { number, league, picture } => {
+                        Event::Ritual(number, read_ritual(&mut client, &league, &picture))
                     }
                     Request::Track { taken, picture } => {
                         let (gold, xp) = read_inventory(&picture);
@@ -323,6 +346,8 @@ impl App {
             controller: None,
             scroll: Default::default(),
             history: load_json(HISTORY_FILE),
+            maps: Maps::load(),
+            maps_days: Some(7),
             tracker: Tracker::load(),
             worth: stash::Worth::load(),
             replaced: None,
@@ -342,6 +367,7 @@ impl App {
             castles_asked: None,
             castles: None,
             market: Market::default(),
+            pictures: Pictures::new(cc.egui_ctx.clone()),
             update: Update::NotAsked,
         })
     }
@@ -362,6 +388,7 @@ impl App {
             Event::Loaded(Err(error)) => self.load_error = Some(format!("{error:#}")),
             Event::Overlay(overlay::Event::Game(log)) => {
                 if self.session.as_ref().is_none_or(|s| *s.log() != log) {
+                    self.maps.settle();
                     self.session = Some(Session::new(log));
                 }
                 self.store_session();
@@ -392,13 +419,50 @@ impl App {
                 self.tab = Tab::Home;
             }
             Event::Overlay(overlay::Event::Copied(text)) => {
-                if text.is_some() || self.settings.second_screen {
+                self.tab = Tab::Price;
+                self.ritual = None;
+                self.status = None;
+                self.copied = Some(text);
+                self.read_copied();
+            }
+            Event::Overlay(overlay::Event::Nothing(picture)) => {
+                if self.settings.second_screen {
                     self.tab = Tab::Price;
                 }
                 self.ritual = None;
                 self.status = None;
-                self.copied = Some(text.unwrap_or_default());
-                self.read_copied();
+                self.copied = None;
+                self.item = None;
+                self.search = Search::Idle;
+                self.search_number += 1;
+                self.notice = Some(match picture {
+                    Err(error) => format!("{error:#}"),
+                    Ok(_) if self.league.is_empty() => {
+                        "Still loading the leagues. Try again in a moment.".to_owned()
+                    }
+                    // See `Pictured` below.
+                    Ok(_) if self.reading => {
+                        "Still reading the last picture. Try again in a moment.".to_owned()
+                    }
+                    Ok(picture) => {
+                        self.reading = true;
+                        let (number, league) = (self.search_number, self.league.clone());
+                        let _ = self.requests.send(Request::Ritual { number, league, picture });
+                        "Looking for a ritual window...".to_owned()
+                    }
+                });
+            }
+            Event::Ritual(number, found) => {
+                self.reading = false;
+                if number == self.search_number {
+                    match ritual_or_notice(found) {
+                        Ok(items) => {
+                            self.ritual = Some(items);
+                            self.tab = Tab::Price;
+                        }
+                        Err(notice) => self.notice = Some(notice),
+                    }
+                }
             }
             Event::Found(number, result) if number == self.search_number => {
                 self.search = Search::Done(result);
@@ -452,8 +516,11 @@ impl App {
             Event::Prices(league, prices) if league == self.market.league => {
                 self.market.asked = false;
                 match prices {
-                    Ok((prices, loaded)) => {
-                        (self.market.prices, self.market.loaded) = (prices, Some(loaded));
+                    Ok(prices) => {
+                        self.market.loaded = Some(prices.loaded);
+                        self.market.prices = prices.by_name;
+                        self.market.pictures = prices.pictures;
+                        self.pictures.retry();
                     }
                     Err(error) => self.market.error = Some(format!("{error:#}")),
                 }
@@ -498,7 +565,10 @@ impl App {
         if let Some(session) = &mut self.session {
             // Brings in level-ups. The Session tab shows the error if the log cannot be read.
             let _ = session.update();
-            session.record(taken, gold, xp, &self.settings.character, overlay::ticks());
+            let player = &self.settings.character;
+            let logged = session.levels.get(player).copied().unwrap_or(0);
+            let level = self.settings.level.max(logged);
+            session.record(taken, gold, xp, player, level, overlay::ticks());
         }
     }
 
@@ -527,11 +597,6 @@ impl App {
             }
             window = Window::Stash;
         }
-        if let Some(items) = reading.ritual {
-            found.push("ritual window".to_owned());
-            self.ritual = Some(items);
-            window = Window::Price;
-        }
         self.tab = Tab::of(window);
         self.hotkeys.show(window, None);
         self.store_session();
@@ -539,8 +604,8 @@ impl App {
             (Some(error), _) => format!("{error:#}"),
             (None, false) => format!("Read: {}", found.join(", ")),
             (None, true) => format!(
-                "Found nothing to read. Open {}the ritual window or your inventory, and keep the cursor off items.",
-                if stash::ON { "a special stash tab, " } else { "" }
+                "Found nothing to read. Open {}your inventory, and keep the cursor off items.",
+                if stash::ON { "a special stash tab or " } else { "" }
             ),
         });
     }
@@ -576,7 +641,9 @@ impl App {
         // The Session tab shows the error if the log cannot be read.
         let _ = session.update();
         session::remember(&mut self.history, session.summary(overlay::ticks()));
-        if let Err(error) = save_json(HISTORY_FILE, &self.history) {
+        self.maps.merge(session.played(&self.settings.character, overlay::ticks()));
+        let saved = save_json(HISTORY_FILE, &self.history).and_then(|()| self.maps.save());
+        if let Err(error) = saved {
             log!("cannot save the session: {error:#}");
             self.status = Some(format!("Cannot save the session: {error:#}"));
         }
@@ -596,7 +663,7 @@ impl App {
                 trade::select_defaults(item);
                 self.start_search();
             }
-            None => self.notice = Some("No item under the cursor."),
+            None => self.notice = Some("The game copied something that is not an item.".to_owned()),
         }
     }
 
@@ -722,14 +789,16 @@ impl App {
             theme::title(ui, &["Ready"], theme::TEXT);
             theme::section(ui, |ui| {
                 ui.vertical_centered(|ui| {
-                    if let Some(notice) = self.notice {
+                    if let Some(notice) = &self.notice {
                         ui.label(notice);
                     }
                     ui.label(format!("In game, hover an item and press {check}."));
-                    ui.label(format!(
-                        "For a {}ritual window, press {read}.",
-                        if stash::ON { "stash tab or a " } else { "" }
-                    ));
+                    ui.label(
+                        "With the mouse off items, the same keys price an open ritual window.",
+                    );
+                    if stash::ON {
+                        ui.label(format!("For a stash tab, press {read}."));
+                    }
                     theme::divider(ui);
                     ui.colored_label(
                         theme::MUTED,
@@ -866,7 +935,7 @@ impl App {
             *market = Market { league: self.league.clone(), search, ..Market::default() };
         }
         // The dashboard also draws itself while it is hidden.
-        if self.hotkeys.dashboard_shown() {
+        if self.hotkeys.is_shown(None) {
             if market.is_stale() {
                 market.asked = true;
                 let _ = self.requests.send(Request::Prices(self.league.clone()));
@@ -895,8 +964,12 @@ impl App {
         };
         ui.horizontal(|ui| {
             if let Some(divine) = market.prices.get("Divine Orb") {
-                let rate = format!("1 divine = {} exalted", thousands(divine.price.exalted));
-                ui.label(theme::bold(rate, 18.0));
+                let rate = format!("= {} exalted", thousands(divine.price.exalted));
+                for (text, name) in [("1 divine", "Divine Orb"), (&rate, "Exalted Orb")] {
+                    ui.label(theme::bold(text, 18.0));
+                    let (area, _) = ui.allocate_exact_size(vec2(24.0, 24.0), egui::Sense::hover());
+                    item_picture(ui, area, &mut self.pictures, &market.pictures, name);
+                }
             }
             let loaded = match loaded.elapsed().as_secs() {
                 0..60 => "Loaded just now".to_owned(),
@@ -912,6 +985,7 @@ impl App {
 
         let market = &self.market;
         let favourites = &self.settings.favourites;
+        let pictures = &mut self.pictures;
         let mut clicked = None;
         if market.search.trim().is_empty() {
             theme::section(ui, |ui| {
@@ -927,7 +1001,7 @@ impl App {
                     .collect();
                 let worth = |quote: Option<Quote>| quote.map_or(-1.0, |q| q.price.divine);
                 rows.sort_by(|a, b| worth(b.1).total_cmp(&worth(a.1)));
-                clicked = market_rows(ui, "favourites", &rows, favourites);
+                clicked = market_rows(ui, "favourites", &rows, favourites, pictures, market);
             });
             ui.add_space(4.0);
             let [rising, falling] = market.movers();
@@ -940,7 +1014,9 @@ impl App {
                         let rows: Vec<_> = movers.into_iter().map(|(n, q)| (n, Some(q))).collect();
                         if rows.is_empty() {
                             ui.colored_label(theme::MUTED, "Nothing in the last 7 days.");
-                        } else if let Some(name) = market_rows(ui, label, &rows, favourites) {
+                        } else if let Some(name) =
+                            market_rows(ui, label, &rows, favourites, pictures, market)
+                        {
                             clicked = Some(name);
                         }
                     });
@@ -953,7 +1029,7 @@ impl App {
                     ui.label("Nothing on the currency exchange has that in its name.");
                     ui.colored_label(theme::MUTED, "Equipment and uniques are not sold there.");
                 } else {
-                    clicked = market_rows(ui, "found", &rows, favourites);
+                    clicked = market_rows(ui, "found", &rows, favourites, pictures, market);
                 }
             });
         }
@@ -963,6 +1039,79 @@ impl App {
             }
             self.save_settings();
         }
+    }
+
+    fn maps_tab(&mut self, ui: &mut egui::Ui) {
+        let player = &self.settings.character;
+        if self.hotkeys.is_shown(None)
+            && let Some(session) = &mut self.session
+        {
+            // The Session page shows the error if the log cannot be read.
+            let _ = session.update();
+            self.maps.merge(session.played(player, overlay::ticks()));
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
+        theme::title(ui, &["Maps"], theme::TEXT);
+        ui.horizontal(|ui| {
+            for (days, label) in [(Some(1), "Today"), (Some(7), "7 days"), (None, "All")] {
+                if theme::gem_toggle(ui, self.maps_days == days, label) {
+                    self.maps_days = days;
+                }
+            }
+        });
+        let maps = self.maps.of_days(self.maps_days, today());
+        if maps.is_empty() {
+            theme::section(ui, |ui| {
+                ui.label("No maps in this time.");
+                let hint = "Start the game, and the maps still in its log show up here.";
+                ui.colored_label(theme::MUTED, hint);
+            });
+            return;
+        }
+        if let Some(averages) = maps::averages(&maps) {
+            theme::section(ui, |ui| map_averages(ui, &averages));
+            ui.add_space(4.0);
+        }
+        theme::section(ui, |ui| {
+            theme::row_header(
+                ui,
+                &[
+                    (0.0, "Area"),
+                    (0.36, "Level"),
+                    (0.47, "Time"),
+                    (0.6, "Deaths"),
+                    (0.72, "XP"),
+                    (0.87, "Gold"),
+                ],
+            );
+            for map in &maps {
+                let deaths = match map.deaths {
+                    None => "-".into(),
+                    Some(0) => RichText::new("0").color(theme::MUTED),
+                    Some(deaths) => theme::bold(deaths.to_string(), 15.0).color(theme::ERROR),
+                };
+                theme::row(
+                    ui,
+                    &[
+                        (0.0, map.name.as_str().into()),
+                        (0.36, map.level.to_string().into()),
+                        (0.47, theme::bold(clock(Duration::from_secs(map.seconds)), 15.0)),
+                        (0.6, deaths),
+                        (0.72, share(map.xp, compact).into()),
+                        (0.87, share(map.gold, compact).into()),
+                    ],
+                );
+            }
+            if maps.iter().any(|map| [map.xp, map.gold].iter().flatten().any(|s| s.guess)) {
+                ui.colored_label(theme::MUTED, GUESSED);
+            }
+        });
+        if player.is_empty() {
+            let hint = "Pick your character on the Session page to count deaths.";
+            ui.colored_label(theme::MUTED, hint);
+        }
+        let hint = "The averages leave out side areas, castles, trials and visits under a minute. XP and gold are known only for maps in which they were read.";
+        ui.colored_label(theme::MUTED, hint);
     }
 
     /// The player's progress at a glance.
@@ -1228,30 +1377,26 @@ impl App {
                     (0.88, "Profit"),
                 ]),
             );
-            let share = |share: Option<session::Share>, text: fn(f64) -> String| {
-                share.map_or("-".to_owned(), |share| {
-                    format!("{}{}", if share.guess { "~" } else { "" }, text(share.amount))
-                })
-            };
             for (run, time, profit) in &runs {
                 let profit = profit.map_or("-".to_owned(), divine_change);
+                let xp = match run.points {
+                    Some(_) => share(run.points, compact),
+                    None => share(run.xp, xp_change),
+                };
                 theme::row(
                     ui,
                     with_profit(&[
                         (0.0, run.name.as_str().into()),
                         (0.32, run.level.to_string().into()),
                         (0.44, theme::bold(clock(*time), 15.0)),
-                        (0.59, share(run.xp, xp_change).into()),
+                        (0.59, xp.into()),
                         (0.75, share(run.gold, signed).into()),
                         (0.88, profit.into()),
                     ]),
                 );
             }
             if runs.iter().any(|(run, ..)| [run.xp, run.gold].iter().flatten().any(|s| s.guess)) {
-                ui.colored_label(
-                    theme::MUTED,
-                    "~ Several maps were run between two readings, so this is divided by time.",
-                );
+                ui.colored_label(theme::MUTED, GUESSED);
             }
         });
         drop(runs);
@@ -1261,6 +1406,7 @@ impl App {
         ui.add_space(4.0);
         if theme::main_button(ui, true, "Start new session").clicked() {
             self.store_session();
+            self.maps.settle();
             if let Some(session) = &mut self.session {
                 session.reset();
             }
@@ -1278,23 +1424,26 @@ impl App {
         ui.ctx().request_repaint_after(Duration::from_secs(1));
     }
 
-    /// `all` adds a list of every castle.
-    fn league_tab(&mut self, ui: &mut egui::Ui, all: bool) {
+    /// The dashboard has room for a list of every castle.
+    fn league_tab(&mut self, ui: &mut egui::Ui, window: Option<Window>) {
         if self.league.is_empty() {
             theme::section(ui, |ui| waiting(ui, "Loading the leagues"));
             return;
         }
         let asked = self.castles_asked.as_ref().filter(|(league, _)| *league == self.league);
         let age = asked.map(|(_, at)| at.elapsed());
-        if age.is_none_or(|age| age >= CASTLES_LIFETIME) {
+        let shown = self.hotkeys.is_shown(window);
+        if shown && age.is_none_or(|age| age >= CASTLES_LIFETIME) {
             if age.is_none() {
                 self.castles = None;
             }
             self.castles_asked = Some((self.league.clone(), Instant::now()));
             let _ = self.requests.send(Request::Castles(self.league.clone()));
         }
-        // Only while this tab is on screen: a hidden panel is never drawn.
-        ui.ctx().request_repaint_after(CASTLES_LIFETIME.saturating_sub(age.unwrap_or_default()));
+        if shown {
+            let rest = CASTLES_LIFETIME.saturating_sub(age.unwrap_or_default());
+            ui.ctx().request_repaint_after(rest);
+        }
 
         theme::title(ui, &["Castles"], theme::TEXT);
         let castles = match &self.castles {
@@ -1349,7 +1498,7 @@ impl App {
                 castle_rows(ui, attacked);
             }
         });
-        if all {
+        if window.is_none() {
             theme::section(ui, |ui| {
                 ui.label("All castles, weakest first");
                 castle_rows(ui, castles.iter().collect());
@@ -1543,16 +1692,16 @@ impl App {
         theme::section(ui, |ui| {
             let settings = &mut self.settings;
             let (check, read) = (settings.check, settings.read);
-            ui.label("Price the item under the cursor");
+            ui.label("Price the item under the cursor, or an open ritual window");
             // Shift would turn the game's Ctrl+C into something else.
             let simple =
                 |modifiers: u32| modifiers & settings::MODIFIERS[2].0 != settings::MODIFIERS[2].0;
             hotkey_choice(ui, "check", &mut settings.check, read, simple);
             ui.add_space(4.0);
             ui.label(if stash::ON {
-                "Read the stash tab, ritual window, gold and XP"
+                "Read the stash tab, gold and XP"
             } else {
-                "Read the ritual window, gold and XP"
+                "Read gold and XP"
             });
             hotkey_choice(ui, "read", &mut settings.read, check, |_| true);
             changed |= (check, read) != (settings.check, settings.read);
@@ -1747,8 +1896,9 @@ impl App {
                 Tab::Market => self.market_tab(ui),
                 Tab::Stash => self.stash_tab(ui),
                 Tab::Session => self.session_tab(ui, if dashboard { usize::MAX } else { 10 }),
+                Tab::Maps => self.maps_tab(ui),
                 Tab::Guide => self.guide_tab(ui),
-                Tab::League => self.league_tab(ui, dashboard),
+                Tab::League => self.league_tab(ui, window),
                 Tab::Settings => self.settings_tab(ui),
                 Tab::About => self.about_tab(ui),
             }
@@ -2217,18 +2367,19 @@ fn log_event(event: &Event) {
             }
             Event::Found(number, Err(e)) => format!("search {number} {}", failed(e)),
             Event::Read(r) => format!(
-                "read: gold {:?}, XP {:?}, stash {:?}, ritual {:?}, error {:?}",
+                "read: gold {:?}, XP {:?}, stash {:?}, error {:?}",
                 r.gold,
                 r.xp,
                 r.stash,
-                r.ritual,
                 r.error.as_ref().map(|e| format!("{e:#}"))
             ),
+            Event::Ritual(number, Ok(items)) => format!("ritual window {number}: {items:?}"),
+            Event::Ritual(number, Err(e)) => format!("ritual window {number} {}", failed(e)),
             Event::Tracked { gold, xp, .. } => format!("tracked: gold {gold:?}, XP {xp:?}"),
             Event::Castles(_, Ok(castles)) =>
                 format!("castles: {:?}", castles.as_ref().map(Vec::len)),
             Event::Castles(_, Err(e)) => format!("castles {}", failed(e)),
-            Event::Prices(_, Ok((prices, _))) => format!("market: {} prices", prices.len()),
+            Event::Prices(_, Ok(prices)) => format!("market: {} prices", prices.by_name.len()),
             Event::Prices(_, Err(e)) => format!("market {}", failed(e)),
             Event::Update(Ok(newest)) => format!("newest version: {newest:?}"),
             Event::Update(Err(e)) => format!("looking for an update {}", failed(e)),
@@ -2238,16 +2389,16 @@ fn log_event(event: &Event) {
                 Overlay::Closed => "game closed".to_owned(),
                 Overlay::Idle => "idle".to_owned(),
                 // Anything else on the clipboard is private.
-                Overlay::Copied(Some(text)) if text.contains("Rarity: ") =>
-                    format!("copied:\n{text}"),
-                Overlay::Copied(text) => format!(
-                    "copied no item, but {} characters",
-                    text.as_ref().map_or(0, |text| text.chars().count())
-                ),
-                Overlay::Pictured(Ok(picture)) | Overlay::Inventory(Ok(picture)) =>
+                Overlay::Copied(text) if text.contains("Rarity: ") => format!("copied:\n{text}"),
+                Overlay::Copied(text) =>
+                    format!("copied no item, but {} characters", text.chars().count()),
+                Overlay::Pictured(Ok(picture))
+                | Overlay::Nothing(Ok(picture))
+                | Overlay::Inventory(Ok(picture)) =>
                     format!("picture of {}x{}", picture.width, picture.height),
-                Overlay::Pictured(Err(e)) | Overlay::Inventory(Err(e)) =>
-                    format!("picture {}", failed(e)),
+                Overlay::Pictured(Err(e))
+                | Overlay::Nothing(Err(e))
+                | Overlay::Inventory(Err(e)) => format!("picture {}", failed(e)),
                 Overlay::Controller(controller) => format!("controller: {controller:?}"),
                 Overlay::Taken(hotkey) => format!("another app has {}", hotkey.label()),
                 // Too many to be of use.
@@ -2319,11 +2470,9 @@ fn read_picture(
         Ok(words) => (words, None),
         Err(e) => (Vec::new(), Some(e)),
     };
-    let ritual_open = scan::ritual_title(&words).is_some();
-    log!("text recognition: {} words, ritual window: {ritual_open}", words.len());
+    log!("text recognition: {} words", words.len());
     let (gold, xp) = (scan::gold(picture, &words), scan::xp(picture));
     let mut stash = None;
-    let mut ritual = None;
     // Without prices, saving a tab would record it as worthless.
     let mut read_items = || -> anyhow::Result<()> {
         if stash::ON {
@@ -2332,29 +2481,43 @@ fn read_picture(
             let icons = icons.as_ref().map_or(&[][..], |i| i);
             if let Some((name, counts)) = scan::stash(picture, icons) {
                 stash = Some((name, priced(client, &league, counts)?));
-                return Ok(());
             }
-        }
-        if ritual_open {
-            let items = scan::ritual(picture, &words, client.icons()?).unwrap_or_default();
-            let items: Vec<_> = items
-                .into_iter()
-                // Tiers of one currency look the same here, so this names the lowest.
-                .map(|(found, count)| match found {
-                    scan::Match::Sure(icon, _) => (icon.names[0].clone(), count),
-                    scan::Match::Either(a, b) => {
-                        (format!("{} or {}", a.names[0], b.names[0]), count)
-                    }
-                })
-                .collect();
-            ritual = Some(priced(client, &league, items)?);
         }
         Ok(())
     };
     if let Err(e) = read_items() {
         error = Some(e);
     }
-    Reading { league, taken, gold, xp, stash, ritual, error }
+    Reading { league, taken, gold, xp, stash, error }
+}
+
+/// Prices everything recognised in an open ritual window. `None` if there is none.
+fn read_ritual(
+    client: &mut trade::Client,
+    league: &str,
+    picture: &Picture,
+) -> anyhow::Result<Option<Vec<Stack>>> {
+    let words = picture.words()?;
+    let open = scan::ritual_title(&words).is_some();
+    log!("text recognition: {} words, ritual window: {open}", words.len());
+    if !open {
+        return Ok(None);
+    }
+    let items = scan::ritual(picture, &words, client.icons()?).unwrap_or_default();
+    let items: Vec<_> = items
+        .into_iter()
+        // Tiers of one currency look the same here, so this names the lowest.
+        .map(|(found, count)| match found {
+            scan::Match::Sure(icon, _) => (icon.names[0].clone(), count),
+            scan::Match::Either(a, b) => (format!("{} or {}", a.names[0], b.names[0]), count),
+        })
+        .collect();
+    priced(client, league, items).map(Some)
+}
+
+/// What the price window lists, or says instead.
+fn ritual_or_notice(found: anyhow::Result<Option<Vec<Stack>>>) -> Result<Vec<Stack>, String> {
+    found.map_err(|error| format!("{error:#}"))?.ok_or_else(|| NOTHING_TO_PRICE.to_owned())
 }
 
 fn priced(
@@ -2468,16 +2631,65 @@ fn stack_rows<'a>(ui: &mut egui::Ui, stacks: impl IntoIterator<Item = &'a Stack>
     }
 }
 
+fn map_averages(ui: &mut egui::Ui, averages: &maps::Averages) {
+    let read = |what: &str, value: Option<(f64, usize)>| match value {
+        Some((value, maps)) => {
+            let plural = if maps == 1 { "" } else { "s" };
+            (compact(value), format!("{what} per map, from {maps} map{plural}"))
+        }
+        None => ("-".to_owned(), format!("{what} per map, not read yet")),
+    };
+    let facts = [
+        (averages.maps.to_string(), "Maps".to_owned()),
+        (format!("{:.2}", averages.per_hour), "Maps per hour".to_owned()),
+        (clock(Duration::from_secs(averages.seconds)), "Average time".to_owned()),
+        (averages.deaths.map_or("-".to_owned(), |deaths| deaths.to_string()), "Deaths".to_owned()),
+        read("XP", averages.xp),
+        read("Gold", averages.gold),
+    ];
+    for facts in facts.chunks(3) {
+        ui.columns(3, |columns| {
+            for (ui, (value, label)) in columns.iter_mut().zip(facts) {
+                ui.vertical_centered(|ui| {
+                    ui.label(theme::bold(value, 22.0));
+                    ui.colored_label(theme::MUTED, label);
+                });
+            }
+        });
+    }
+}
+
+/// Draws an item's picture in the middle of `area`, once it is loaded.
+fn item_picture(
+    ui: &egui::Ui,
+    area: egui::Rect,
+    pictures: &mut Pictures,
+    addresses: &HashMap<String, String>,
+    name: &str,
+) {
+    let Some(picture) = addresses.get(name).and_then(|at| pictures.get(ui.ctx(), at)) else {
+        return;
+    };
+    let size = picture.resolution_vec2();
+    let size = size * (area.size() / size).min_elem();
+    let whole = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    let place = egui::Rect::from_center_size(area.center(), size);
+    ui.painter().image(picture.id(), place, whole, Color32::WHITE);
+}
+
 /// Items with a gem that is set for favourites. Returns the name of the item whose gem was clicked.
 fn market_rows(
     ui: &mut egui::Ui,
     list: &str,
     rows: &[(&str, Option<Quote>)],
     favourites: &BTreeSet<String>,
+    pictures: &mut Pictures,
+    market: &Market,
 ) -> Option<String> {
     const GEM: f32 = 30.0;
-    let name_at = GEM / ui.available_width();
-    theme::row_header(ui, &[(name_at, "Item"), (0.58, "Price"), (0.82, "7 days")]);
+    const PICTURE: f32 = 24.0;
+    let name_at = (GEM + PICTURE) / ui.available_width();
+    theme::row_header(ui, &[(name_at, "Item"), (0.6, "Price"), (0.82, "7 days")]);
     let mut clicked = None;
     for &(name, quote) in rows {
         let price = match quote {
@@ -2487,13 +2699,16 @@ fn market_rows(
         let trend = quote.and_then(|quote| quote.trend).map_or("-".into(), |trend| {
             RichText::new(format!("{trend:+.0}%")).color(trend_color(trend))
         });
-        let row = theme::row(ui, &[(name_at, name.into()), (0.58, price), (0.82, trend)]);
+        let row = theme::row(ui, &[(name_at, name.into()), (0.6, price), (0.82, trend)]);
         if !ui.is_rect_visible(row) {
             continue;
         }
         let (gem, rest) = row.split_left_right_at_x(row.left() + GEM);
         let click = ui.interact(rest, ui.scope_id().with((list, name)), egui::Sense::click());
-        if click.on_hover_text("Open on the wiki").clicked() {
+        let picture = rest.with_max_x(rest.left() + PICTURE).shrink2(vec2(0.0, 1.0));
+        item_picture(ui, picture, pictures, &market.pictures, name);
+        // The name may be cut off in the row.
+        if click.on_hover_text(format!("{name}\nOpen on the wiki")).clicked() {
             overlay::open_url(&trade::wiki_url(name));
         }
         let gem = gem.with_min_x(gem.left() + 6.0);
@@ -2718,6 +2933,24 @@ fn xp_change(levels: f64) -> String {
     format!("{:+.1}%", levels * 100.0)
 }
 
+/// 35512345.0 becomes "+35.5M".
+fn compact(number: f64) -> String {
+    let sign = if number < 0.0 { '-' } else { '+' };
+    // Just below a limit it would round to "1000.0K".
+    match number.abs() {
+        size @ 999_950.0.. => format!("{sign}{:.1}M", size / 1e6),
+        size @ 999.5.. => format!("{sign}{:.1}K", size / 1e3),
+        size => format!("{sign}{size:.0}"),
+    }
+}
+
+/// With "~" if it is a guess.
+fn share(share: Option<session::Share>, text: fn(f64) -> String) -> String {
+    share.map_or("-".to_owned(), |share| {
+        format!("{}{}", if share.guess { "~" } else { "" }, text(share.amount))
+    })
+}
+
 fn divine_change(divine: f64) -> String {
     format!("{divine:+.2} div")
 }
@@ -2870,6 +3103,21 @@ fn save_league(league: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortens_numbers() {
+        let texts = [35_512_345.0, 999_960.0, 47_100.0, 999.6, 0.0, -1_600_000.0].map(compact);
+        assert_eq!(texts, ["+35.5M", "+1.0M", "+47.1K", "+1.0K", "+0", "-1.6M"]);
+    }
+
+    #[test]
+    fn says_why_there_are_no_ritual_prices() {
+        assert_eq!(ritual_or_notice(Ok(None)).unwrap_err(), NOTHING_TO_PRICE);
+        // An open window without anything known is still a ritual window.
+        assert!(ritual_or_notice(Ok(Some(Vec::new()))).unwrap().is_empty());
+        let offline = anyhow::anyhow!("offline").context("Cannot load prices");
+        assert_eq!(ritual_or_notice(Err(offline)).unwrap_err(), "Cannot load prices: offline");
+    }
 
     #[test]
     fn compares_versions_by_number() {

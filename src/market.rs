@@ -10,6 +10,8 @@ const MOVERS: usize = 5;
 pub struct Market {
     pub league: String,
     pub prices: HashMap<String, Quote>,
+    /// Addresses of the items' pictures, by name.
+    pub pictures: HashMap<String, String>,
     pub loaded: Option<Instant>,
     /// Waiting for prices.
     pub asked: bool,

@@ -20,6 +20,7 @@ const CASTLES: &str = "https://web.poecdn.com/api/endgame-castles";
 const WIKI: &str = "https://www.poe2wiki.net/wiki/Special:Search";
 const RELEASES: &str = "https://api.github.com/repos/NahilSenapi/poe2-lens/releases/latest";
 const NINJA: &str = "https://poe.ninja/poe2/api/economy/exchange/current/overview";
+const PICTURES: &str = "https://assets.poe.ninja/";
 /// poe.ninja refreshes PoE 2 prices about once an hour.
 pub const PRICE_LIFETIME: Duration = Duration::from_secs(60 * 60);
 const DATA_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
@@ -104,10 +105,13 @@ pub enum Answer {
     Exchange(Quote),
 }
 
-struct Prices {
+#[derive(Clone)]
+pub struct Prices {
     league: String,
-    loaded: Instant,
-    by_name: HashMap<String, Quote>,
+    pub loaded: Instant,
+    pub by_name: HashMap<String, Quote>,
+    /// Addresses of the items' pictures, by name.
+    pub pictures: HashMap<String, String>,
 }
 
 pub struct Client {
@@ -168,23 +172,27 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
+pub fn agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .user_agent(concat!(
+            "poe2-lens/",
+            env!("CARGO_PKG_VERSION"),
+            " (+",
+            env!("CARGO_PKG_REPOSITORY"),
+            ")"
+        ))
+        .timeout_global(Some(Duration::from_secs(15)))
+        .http_status_as_error(false)
+        // Also refuses a redirect to an unprotected address.
+        .https_only(true)
+        .build();
+    config.into()
+}
+
 impl Client {
     pub fn new() -> Self {
-        let config = ureq::Agent::config_builder()
-            .user_agent(concat!(
-                "poe2-lens/",
-                env!("CARGO_PKG_VERSION"),
-                " (+",
-                env!("CARGO_PKG_REPOSITORY"),
-                ")"
-            ))
-            .timeout_global(Some(Duration::from_secs(15)))
-            .http_status_as_error(false)
-            // Also refuses a redirect to an unprotected address.
-            .https_only(true)
-            .build();
         Self {
-            agent: config.into(),
+            agent: agent(),
             prices: None,
             icons: Vec::new(),
             waits: crate::load_json(WAITS_FILE),
@@ -277,6 +285,7 @@ impl Client {
             .is_some_and(|p| p.league == league && p.loaded.elapsed() < PRICE_LIFETIME);
         if !fresh {
             let mut by_name = HashMap::new();
+            let mut pictures = HashMap::new();
             let mut growth = HashMap::from([("divine".to_owned(), 1.0)]);
             for category in EXCHANGE_CATEGORIES {
                 let url = format!("{NINJA}?league={}&type={category}", encode(league));
@@ -285,20 +294,25 @@ impl Client {
                 if response.status() != 200 {
                     bail!("poe.ninja error {}", response.status().as_u16());
                 }
-                read_prices(&response.body_mut().read_json()?, &mut by_name, &mut growth);
+                let overview = response.body_mut().read_json()?;
+                read_prices(&overview, &mut by_name, &mut growth);
+                read_pictures(&overview, &mut pictures);
             }
             crate::log!("poe.ninja: {} prices for {league}", by_name.len());
-            self.prices =
-                Some(Prices { league: league.to_owned(), loaded: Instant::now(), by_name });
+            self.prices = Some(Prices {
+                league: league.to_owned(),
+                loaded: Instant::now(),
+                by_name,
+                pictures,
+            });
         }
         Ok(&self.prices.as_ref().expect("loaded above").by_name)
     }
 
-    /// A copy of all exchange prices, and when they were loaded.
-    pub fn market(&mut self, league: &str) -> Result<(HashMap<String, Quote>, Instant)> {
+    /// A copy of all exchange prices.
+    pub fn market(&mut self, league: &str) -> Result<Prices> {
         self.exchange_prices(league)?;
-        let prices = self.prices.as_ref().expect("loaded above");
-        Ok((prices.by_name.clone(), prices.loaded))
+        Ok(self.prices.clone().expect("loaded above"))
     }
 
     /// The version of the newest release. `None` if GitHub shows none, as for a private project.
@@ -444,7 +458,7 @@ impl Client {
 }
 
 /// The part of the address that is unique to the picture, safe to use as a file name.
-fn icon_file(image: &str) -> String {
+pub fn icon_file(image: &str) -> String {
     let mut parts = image.rsplit('/');
     let (name, hash) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
     format!("{hash}-{name}")
@@ -489,6 +503,15 @@ fn read_prices(
             .map(|factor| (factor - 1.0) * 100.0);
         let traded = line["volumePrimaryValue"].as_f64().unwrap_or(0.0) * divine;
         Some(((*name).to_owned(), Quote { price, trend, traded }))
+    }));
+}
+
+fn read_pictures(overview: &Value, by_name: &mut HashMap<String, String>) {
+    let items = overview["items"].as_array().into_iter().flatten();
+    by_name.extend(items.filter_map(|item| {
+        // Never an address of someone else, whatever the answer says.
+        let address = item["image"].as_str().filter(|address| address.starts_with(PICTURES))?;
+        Some((item["name"].as_str()?.to_owned(), address.to_owned()))
     }));
 }
 
@@ -796,6 +819,13 @@ mod tests {
     fn names_icon_files_safely() {
         assert_eq!(icon_file("/gen/image/Wz/fdc8/FireRune.png"), "fdc8-FireRune.png");
         assert_eq!(icon_file(r"/a/..\..\x/C:\b"), "..-..-x-C--b");
+        let mut pictures = HashMap::new();
+        let item = |name: &str, image: &str| json!({ "name": name, "image": image });
+        let good = "https://assets.poe.ninja/poe2/items/omen/light.webp";
+        let items = [item("Omen", good), item("Odd", "https://example.com/a.webp")];
+        read_pictures(&json!({ "items": items }), &mut pictures);
+        assert_eq!(pictures, HashMap::from([("Omen".to_owned(), good.to_owned())]));
+        assert_eq!(icon_file(good), "omen-light.webp");
     }
 
     #[test]

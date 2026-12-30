@@ -12,6 +12,15 @@ The version number lives in `Cargo.toml`. Add an entry here for each one; `relea
 ## 0.8.0 (2026-12-30)
 
 - Market page on the dashboard: the divine to exalted rate, your favourite items, what rose and fell most in 7 days, and a search over everything on the currency exchange
+- Pictures of the items on the Market page
+- Maps page on the dashboard: every map with time, deaths, XP and gold, kept across sessions, and averages for today, 7 days or all. It starts with the maps still in the game's log
+- XP of a map is shown as a number instead of a share of the level
+- The price-check key also prices an open ritual window, when the mouse is not on an item. Ctrl+Shift+D now reads only gold and XP
+- A click on the game closes the price window. The other windows stay until Esc
+- Fixed: the endgame town counted as a map
+- Fixed: the time in a map was lost when the game crashed or was closed in it
+- Fixed: XP read before the level was known was left out of a map
+- The castles load only while they are on screen
 - Hotkeys can use Ctrl+Alt, such as Ctrl+Alt+D for a price check. Choose it under Settings
 
 ## 0.7.0 (2026-12-30)

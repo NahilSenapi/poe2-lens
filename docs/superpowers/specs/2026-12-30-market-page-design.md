@@ -15,7 +15,6 @@ The app already downloads about 690 currency exchange prices with 7-day trends, 
 
 - Equipment and uniques: they are not on the currency exchange.
 - Price alerts, charts per item, and a window over the game.
-- Item pictures, for now: names only, like the Stash page.
 - Anything copied from PoE Overlay II's artwork or layout. The page uses the parts in `src/theme.rs`.
 
 ## Approaches
@@ -50,6 +49,10 @@ Each row shows a gem that adds or removes the favourite, the name, the price and
 - `src/main.rs`: the page, a request and an event for the prices, and when to ask for them.
 - `src/settings.rs`: `favourites`.
 - `README.md`, `memory.md`, `version.md`: part of 0.8.0, which is not released yet.
+
+## Added later: pictures
+
+The owner asked for item pictures after trying the page. They come from poe.ninja, whose price answers name one for every item.
 
 ## Tests
 
