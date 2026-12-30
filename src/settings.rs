@@ -107,6 +107,10 @@ pub struct Settings {
     /// Reads the screen.
     pub read: Hotkey,
     pub pad: Pad,
+    /// Whether gold and XP are read each time the player opens the inventory.
+    pub track: bool,
+    /// The game's key for the inventory.
+    pub inventory: u16,
     pub side: Side,
     /// 1.0 is normal size.
     pub size: f32,
@@ -134,6 +138,8 @@ impl Default for Settings {
             check: Hotkey { modifiers: MOD_CONTROL, key },
             read: Hotkey { modifiers: MOD_CONTROL | MOD_SHIFT, key },
             pad: Pad::default(),
+            track: false,
+            inventory: u16::from(b'I'),
             side: Side::AwayFromCursor,
             size: 1.0,
             opacity: 100,
@@ -156,6 +162,9 @@ impl Settings {
         if !usable(settings.check) || !usable(settings.read) || settings.check == settings.read {
             let standard = Self::default();
             (settings.check, settings.read) = (standard.check, standard.read);
+        }
+        if !keys(MOD_CONTROL).any(|key| key == settings.inventory) {
+            settings.inventory = Self::default().inventory;
         }
         settings.size = if settings.size.is_finite() { settings.size.clamp(0.8, 1.5) } else { 1.0 };
         // Below this, nobody would find the windows again.

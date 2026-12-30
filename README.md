@@ -26,6 +26,8 @@ To update, quit the app and start the new file. Your settings and history stay.
 
 On PlayStation controllers, View is the Create or Share button and LB is L1. Hotkeys, sizes, opacity and second monitor mode are under **Settings**.
 
+**Gold and XP of each map:** on the Session page, turn on **Track gold and XP of each map by itself**. Each time you press your inventory key, the app takes one picture of the game, reads your gold and XP, and throws the picture away. Open your inventory once per map, before you leave it, for exact numbers. Not available with a controller yet; use the shortcut above.
+
 On first start, pick your league at the top left and your character in the Session page. XP per hour needs the character.
 
 ## Send a log
@@ -51,7 +53,7 @@ Send the log privately rather than posting it in public.
 
 ## What it does and does not do
 
-It copies the item under the mouse or takes one picture of the game when you press a key, and it reads the game's log file. It does not read the game's memory or play for you. Prices come from the official trade site and poe.ninja. The trade site's search is not part of the official API, so using it is at your own risk.
+It copies the item under the mouse or takes one picture of the game when you press a key (your inventory key too, if you turn on tracking), and it reads the game's log file. It does not read the game's memory or play for you. Prices come from the official trade site and poe.ninja. The trade site's search is not part of the official API, so using it is at your own risk.
 
 This product isn't affiliated with or endorsed by Grinding Gear Games in any way.
 

@@ -9,6 +9,13 @@ This project uses [Semantic Versioning](https://semver.org): MAJOR.MINOR.PATCH.
 While the version is 0.x, a MINOR release may also break things.
 The version number lives in `Cargo.toml`. Add an entry here for each one; `release.ps1` checks for it.
 
+## 0.6.0 (2026-12-30)
+
+- Gold and XP of each map, in the list of maps on the Session page
+- They can be read without a hotkey: turn on "Track gold and XP of each map by itself" on the Session page or in Settings, and the app reads them once each time you press your inventory key. Off by default
+- A session starts by itself when you enter the first map, and ends when you close the game. Time in the hideout before the first map no longer counts
+- Gains between two readings go to the maps played in between; "~" marks those divided by time
+
 ## 0.5.2 (2026-12-30)
 
 - Fixed: a price check could fail with "limit reached" although the search itself had worked

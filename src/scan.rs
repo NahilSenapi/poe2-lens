@@ -358,6 +358,16 @@ fn icon_features(picture: &Picture, x: f32, y: f32, size: f32) -> (Vec<f32>, Vec
     (color, grey)
 }
 
+/// Whether the inventory is open, by its title. Gold lying on the ground looks like the player's.
+pub fn inventory_open(picture: &Picture, words: &[Word]) -> bool {
+    let (width, height) = (picture.width as f32, picture.height as f32);
+    words.iter().any(|word| {
+        word.text.eq_ignore_ascii_case("inventory")
+            && (0.2..0.6).contains(&((width - word.x) / height))
+            && word.y < 0.09 * height
+    })
+}
+
 /// The player's gold, shown under the open inventory.
 pub fn gold(picture: &Picture, words: &[Word]) -> Option<u64> {
     let (width, height) = (picture.width as f32, picture.height as f32);
@@ -512,6 +522,17 @@ mod tests {
         fill(&mut picture, left + width / 2, 1060, width / 4, 20, 160);
         assert_eq!(xp(&picture), None);
         assert_eq!(xp(&blank(300, 1080)), None);
+    }
+
+    #[test]
+    fn knows_an_open_inventory() {
+        let title = |text: &str, x, y| Word { text: text.into(), x, y, width: 90.0, height: 14.0 };
+        let open = |word| inventory_open(&blank(1920, 1080), &[word]);
+        assert!(open(title("INVENTORY", 1527.0, 62.0)));
+        assert!(!open(title("COSMETICS", 1527.0, 62.0)));
+        // The chat and the middle of the screen.
+        assert!(!open(title("inventory", 100.0, 62.0)));
+        assert!(!open(title("inventory", 1527.0, 600.0)));
     }
 
     #[test]

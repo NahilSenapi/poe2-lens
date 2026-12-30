@@ -11,7 +11,7 @@ PoE2 Lens, a Path of Exile 2 overlay in Rust: fast, clean, responsive, and light
 | Price check, including runes, expedition items and omens | Done, one hovered item at a time |
 | Price of a whole ritual window at once | Done for everything that stacks; equipment needs Ctrl+D |
 | Session tracker: time in map | Done |
-| Session tracker: XP and gold per hour | Done, by reading the screen |
+| Session tracker: XP and gold per hour, and per map | Done, by reading the screen |
 | Stash tracker | Done by reading the screen, but switched off by the owner on 2026-12-30 until GGG releases a stash API for Path of Exile 2. `stash::ON` in `src/stash.rs` brings back everything, profit included |
 | League tab (castles) and XP penalty | Done |
 | Separate movable windows, pinned tracker, dashboard | Done |
@@ -38,6 +38,7 @@ PoE2 Lens, a Path of Exile 2 overlay in Rust: fast, clean, responsive, and light
 - **Controller:** Xbox ones are read through XInput every 33 ms, only while one is connected and the game or the dashboard is in front. XInput cannot hide presses from the game, hence the held button. The price check still sends Ctrl+C, and whether the game copies the item selected with a controller is not known; reading the screen sends nothing. The game itself switches between controller and mouse since 1.0.
 - **Fonts:** Alegreya SC for titles and Alegreya for text (Open Font License, `assets/`), chosen for being close to the game's lettering; blackletter (Grenze) looked wrong to the owner, and Marcellus is what makes the PoE Overlay look. Saved at fixed weights, Latin and Cyrillic only. The full-height, fixed-width digits were made the default, because egui cannot switch them on and timers would jitter.
 - **Prices:** anything the currency exchange trades is priced from poe.ninja, everything else from trade listings.
+- **Sessions** start with the first map and end when the game closes (owner's request, 2026-12-30). "Start new session" outside a map waits for the next one.
 - **Session time:** read from `Client.txt` once a second, only while the tracker or a session page is on screen. Going back into the same map (same area and seed) continues its timer.
 - **Focus:** the windows over the game never take focus from the game. This means it cannot have text fields, so everything is a click.
 - **Hotkeys:** registered only while the game is in front, so Ctrl+D keeps working in other apps. Ctrl+D was chosen because other PoE 2 price checkers use it.
@@ -47,6 +48,9 @@ PoE2 Lens, a Path of Exile 2 overlay in Rust: fast, clean, responsive, and light
 ## Screen reading
 
 The official API offers none of this for PoE 2 (see above), so Ctrl+Shift+D takes one picture of the game and `src/scan.rs` reads it. One press, one picture: never poll. The picture is not saved or sent anywhere.
+
+- **Tracking by itself** (owner's request, after PoE Overlay II): GGG's rule is one reading per manual key press while the user is aware of it, so a timer or a map change must never trigger one. The player's own inventory key does (`Event::Inventory`), half a second after the press. That this counts is our reading of the rule, not GGG's word. Hence off by default, with the explanation next to the switch. Overwolf offers its apps gold and XP directly (`character_gold`, `character_exp`), which is probably how PoE Overlay II does it; this app cannot use that.
+- Gold is only believed there if the title "Inventory" is on screen, because gold on the ground looks the same. Less gold than before was spent and counts for no map. Gains are divided by time in the maps since the last reading; under 10 seconds in a map is walking out.
 
 - First tried in the real game on 2026-12-30, by a tester at 2560x1440: price checks worked, and the XP bar was found (not yet compared with the true value). Gold, ritual windows and stash tabs are still untried there. Built and measured on screenshots found online, at 720p, 990p and 1080p.
 - **Stash tabs:** recognised by where their slots are. The right tab scored 1.00 on 5 screenshots, the best wrong one 0.54.

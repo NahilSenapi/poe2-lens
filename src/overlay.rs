@@ -70,6 +70,8 @@ const WM_DASHBOARD: u32 = WM_APP + 4;
 const TICK: u32 = 2000;
 /// How often to look at the controller, which does not report by itself.
 const PAD_TICK: u32 = 33;
+/// The inventory slides in after its key was pressed.
+const INVENTORY_DELAY: u32 = 500;
 /// Without input for this long, the player is idle.
 const IDLE: u32 = 5 * 60 * 1000;
 
@@ -88,6 +90,8 @@ pub enum Event {
     Copied(Option<String>),
     /// The other hotkey was pressed; this is what the game showed.
     Pictured(anyhow::Result<Picture>),
+    /// The player pressed the inventory key; the same, for gold and XP only.
+    Inventory(anyhow::Result<Picture>),
     /// A controller was connected or removed.
     Controller(Option<Controller>),
     /// The controller scrolls the dashboard or the windows over the game, this many points down.
@@ -142,6 +146,8 @@ pub struct Config {
     pub check: Hotkey,
     pub read: Hotkey,
     pub pad: Pad,
+    /// The key that opens the inventory, if gold and XP are read when it is pressed.
+    pub inventory: Option<u16>,
     pub side: Side,
     pub size: f32,
     /// In percent.
@@ -597,6 +603,10 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
     let mut ours = false;
     let mut esc = false;
     let mut pad_timer = 0;
+    let mut inventory_timer = 0;
+    // A key that is down already was pressed before.
+    let mut inventory_down = true;
+    let mut inventory_due: Option<u32> = None;
     let mut controller = None;
     let mut missing = 0;
     let mut input = Input::default();
@@ -612,6 +622,30 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
             } else {
                 show(shared, window, game, beside);
             }
+        }
+    };
+    // Without the windows over the parts that `matters` names, or those would be in the picture.
+    let take_picture = |game, matters: fn(RECT, RECT) -> bool| {
+        let covers = |window: &Window| {
+            let handle = lock(shared).handles[*window as usize] as HWND;
+            let (mut area, mut whole) = (RECT::default(), RECT::default());
+            // SAFETY: the out-pointers are to live locals.
+            unsafe {
+                GetWindowRect(handle, &mut area);
+                GetWindowRect(game, &mut whole);
+            }
+            matters(area, whole)
+        };
+        let open: Vec<_> = Window::ALL.into_iter().filter(is_open).filter(covers).collect();
+        // SAFETY: only windows are passed, which each function checks or owns.
+        unsafe {
+            open.iter().for_each(|window| hide(shared, *window));
+            if !open.is_empty() {
+                wait_until_hidden(shared, &open);
+            }
+            let picture = Picture::capture(game);
+            open.iter().for_each(|window| show(shared, *window, game, None));
+            picture
         }
     };
     // SAFETY: see `start`.
@@ -663,6 +697,25 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
                     }
                     in_game = now;
                     ours = is_own(window);
+                }
+                // GGG allows one reading of the screen per key press, so never read without one.
+                WM_TIMER if inventory_timer != 0 && msg.wParam == inventory_timer => {
+                    let Some(key) = config().inventory else { continue };
+                    let held = |key: u16| GetAsyncKeyState(i32::from(key));
+                    let state = held(key);
+                    // The lowest bit tells of a press that is over already.
+                    let pressed = !inventory_down && state != 0;
+                    inventory_down = state < 0;
+                    if pressed && held(VK_CONTROL) >= 0 && held(VK_MENU) >= 0 {
+                        inventory_due.get_or_insert(ticks().wrapping_add(INVENTORY_DELAY));
+                    }
+                    let due = |at: &mut u32| ticks().wrapping_sub(*at) < u32::MAX / 2;
+                    if inventory_due.take_if(due).is_some()
+                        && away.is_none()
+                        && is_game(GetForegroundWindow())
+                    {
+                        on_event(Event::Inventory(take_picture(game, covers_inventory)));
+                    }
                 }
                 WM_TIMER if pad_timer != 0 && msg.wParam == pad_timer => {
                     let before = input.held;
@@ -765,15 +818,7 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
                             thread::sleep(Duration::from_millis(300));
                         }
                         if msg.wParam == HOTKEY_READ as WPARAM {
-                            // They would cover part of the game in the picture.
-                            let open: Vec<_> = Window::ALL.into_iter().filter(is_open).collect();
-                            open.iter().for_each(|window| hide(shared, *window));
-                            if !open.is_empty() {
-                                wait_until_hidden(shared, &open);
-                            }
-                            let picture = Picture::capture(game);
-                            open.iter().for_each(|window| show(shared, *window, game, None));
-                            on_event(Event::Pictured(picture));
+                            on_event(Event::Pictured(take_picture(game, |_, _| true)));
                         } else {
                             on_event(Event::Copied(copy_hovered_item()));
                             present(Window::Price, game, second, None);
@@ -840,6 +885,14 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
                 KillTimer(null_mut(), pad_timer);
                 pad_timer = 0;
             }
+            let watch = in_game && config().inventory.is_some();
+            if watch && inventory_timer == 0 {
+                (inventory_down, inventory_due) = (true, None);
+                inventory_timer = SetTimer(null_mut(), 0, PAD_TICK, None);
+            } else if !watch && inventory_timer != 0 {
+                KillTimer(null_mut(), inventory_timer);
+                inventory_timer = 0;
+            }
             // Esc belongs to the game unless there is a window to close.
             let closable = |window: &Window| *window != Window::Tracker && is_open(window);
             let wanted = away.is_some() || in_game && Window::ALL.iter().any(closable);
@@ -851,6 +904,12 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
             }
         }
     }
+}
+
+/// Whether a window is over the inventory on the right or the XP bar at the bottom.
+fn covers_inventory(window: RECT, game: RECT) -> bool {
+    let height = game.bottom - game.top;
+    window.right > game.right - height * 77 / 100 || window.bottom > game.bottom - height * 3 / 100
 }
 
 /// Without this a window fades out, and would still be in a picture taken right after.
@@ -1181,6 +1240,15 @@ mod tests {
         assert_eq!(pad_hotkey(pad, u16::MAX, hold | check), None);
         assert_eq!(pad_hotkey(Pad { hold: 0, ..pad }, 0, check), None);
         assert_eq!((stick(0), stick(-7000), stick(32767), stick(i16::MIN)), (0.0, 0.0, 1.0, -1.0));
+    }
+
+    #[test]
+    fn leaves_the_tracker_in_place_for_the_inventory() {
+        let game = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let at = |left, top| RECT { left, top, right: left + 244, bottom: top + 124 };
+        assert!(!covers_inventory(at(0, 216), game));
+        assert!(covers_inventory(at(1200, 216), game));
+        assert!(covers_inventory(at(0, 950), game));
     }
 
     #[test]

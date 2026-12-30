@@ -55,6 +55,12 @@ enum Event {
     /// Carries the number of the search it answers, so late answers can be dropped.
     Found(u64, anyhow::Result<Answer>),
     Read(Reading),
+    /// Gold and XP, read because the player opened the inventory.
+    Tracked {
+        taken: Instant,
+        gold: Option<u64>,
+        xp: Option<f64>,
+    },
     /// Carries the league. `None` if it has no castles.
     Castles(String, anyhow::Result<Option<Vec<Castle>>>),
     /// The newest version, `None` if GitHub shows none.
@@ -84,6 +90,11 @@ enum Request {
     },
     Read {
         league: String,
+        taken: Instant,
+        picture: Picture,
+    },
+    /// Only gold and XP.
+    Track {
         taken: Instant,
         picture: Picture,
     },
@@ -235,6 +246,7 @@ impl App {
                     Request::Load => "load trade data",
                     Request::Search { .. } => "price check",
                     Request::Read { .. } => "read picture",
+                    Request::Track { .. } => "read inventory",
                     Request::Castles(_) => "load castles",
                     Request::Update => "look for an update",
                 };
@@ -246,6 +258,10 @@ impl App {
                     }
                     Request::Read { league, taken, picture } => {
                         Event::Read(read_picture(&mut client, league, taken, &picture))
+                    }
+                    Request::Track { taken, picture } => {
+                        let (gold, xp) = read_inventory(&picture);
+                        Event::Tracked { taken, gold, xp }
                     }
                     Request::Castles(league) => {
                         let castles = client.castles(&league);
@@ -390,6 +406,18 @@ impl App {
                     hotkey.label()
                 ));
             }
+            // Already in the log. The player did not ask for this one, so it stays quiet.
+            Event::Overlay(overlay::Event::Inventory(Err(_))) => {}
+            Event::Overlay(overlay::Event::Inventory(Ok(_))) if self.reading => {}
+            Event::Overlay(overlay::Event::Inventory(Ok(picture))) => {
+                self.reading = true;
+                let _ = self.requests.send(Request::Track { taken: Instant::now(), picture });
+            }
+            Event::Tracked { taken, gold, xp } => {
+                self.reading = false;
+                self.record(taken, gold, xp);
+                self.store_session();
+            }
             Event::Read(reading) => {
                 self.reading = false;
                 self.keep(reading);
@@ -403,6 +431,14 @@ impl App {
         }
     }
 
+    fn record(&mut self, taken: Instant, gold: Option<u64>, xp: Option<f64>) {
+        if let Some(session) = &mut self.session {
+            // Brings in level-ups. The Session tab shows the error if the log cannot be read.
+            let _ = session.update();
+            session.record(taken, gold, xp, &self.settings.character, overlay::ticks());
+        }
+    }
+
     fn keep(&mut self, reading: Reading) {
         let mut found = Vec::new();
         if let Some(gold) = reading.gold {
@@ -411,11 +447,7 @@ impl App {
         if let Some(xp) = reading.xp {
             found.push(format!("XP bar {:.1}%", xp * 100.0));
         }
-        if let Some(session) = &mut self.session {
-            // Brings in level-ups. The Session tab shows the error if the log cannot be read.
-            let _ = session.update();
-            session.record(reading.taken, reading.gold, reading.xp, &self.settings.character);
-        }
+        self.record(reading.taken, reading.gold, reading.xp);
         let mut window = Window::Session;
         let mut error = reading.error;
         self.replaced = None;
@@ -978,14 +1010,19 @@ impl App {
         // The log may lack the newest level, so it only ever raises what the user picked.
         let mut level_changed = logged > self.settings.level;
         self.settings.level = self.settings.level.max(logged);
+        let mut track_changed = false;
         let runs: Vec<_> = session.runs(overlay::ticks()).collect();
         let total: Duration = runs.iter().map(|(_, time, _)| *time).sum();
         theme::title(ui, &["Time in maps"], theme::TEXT);
         theme::section(ui, |ui| {
             ui.vertical_centered(|ui| {
                 theme::figure(ui, clock(total));
-                let started = clock(session.started.elapsed());
-                ui.colored_label(theme::MUTED, format!("Session length {started}"));
+                let length = if session.begun() {
+                    format!("Session length {}", clock(session.started.elapsed()))
+                } else {
+                    "The session starts with your first map".to_owned()
+                };
+                ui.colored_label(theme::MUTED, length);
                 if let Some(average) = total.checked_div(runs.len() as u32) {
                     let average = clock(average);
                     ui.colored_label(theme::MUTED, format!("{average} average per map"));
@@ -994,7 +1031,11 @@ impl App {
         });
         ui.add_space(4.0);
         let read = self.settings.read.label();
-        theme::section(ui, |ui| gains(ui, session, runs.len(), &read));
+        theme::section(ui, |ui| {
+            gains(ui, session, runs.len(), &read);
+            theme::divider(ui);
+            track_changed |= track_choice(ui, &mut self.settings);
+        });
         ui.add_space(4.0);
         theme::section(ui, |ui| level_changed |= xp_penalty(ui, session, &mut self.settings));
         ui.add_space(4.0);
@@ -1005,23 +1046,43 @@ impl App {
             }
             theme::row_header(
                 ui,
-                with_profit(&[(0.0, "Area"), (0.42, "Level"), (0.56, "Time"), (0.74, "Profit")]),
+                with_profit(&[
+                    (0.0, "Area"),
+                    (0.32, "Level"),
+                    (0.44, "Time"),
+                    (0.59, "XP"),
+                    (0.75, "Gold"),
+                    (0.88, "Profit"),
+                ]),
             );
+            let share = |share: Option<session::Share>, text: fn(f64) -> String| {
+                share.map_or("-".to_owned(), |share| {
+                    format!("{}{}", if share.guess { "~" } else { "" }, text(share.amount))
+                })
+            };
             for (run, time, profit) in &runs {
                 let profit = profit.map_or("-".to_owned(), divine_change);
                 theme::row(
                     ui,
                     with_profit(&[
                         (0.0, run.name.as_str().into()),
-                        (0.42, run.level.to_string().into()),
-                        (0.56, theme::bold(clock(*time), 15.0)),
-                        (0.74, profit.into()),
+                        (0.32, run.level.to_string().into()),
+                        (0.44, theme::bold(clock(*time), 15.0)),
+                        (0.59, share(run.xp, xp_change).into()),
+                        (0.75, share(run.gold, signed).into()),
+                        (0.88, profit.into()),
                     ]),
+                );
+            }
+            if runs.iter().any(|(run, ..)| [run.xp, run.gold].iter().flatten().any(|s| s.guess)) {
+                ui.colored_label(
+                    theme::MUTED,
+                    "~ Several maps were run between two readings, so this is divided by time.",
                 );
             }
         });
         drop(runs);
-        if level_changed {
+        if level_changed || track_changed {
             self.save_settings();
         }
         ui.add_space(4.0);
@@ -1035,7 +1096,10 @@ impl App {
         self.past_sessions(ui, past);
         ui.colored_label(
             theme::MUTED,
-            format!("Time comes from the game's Client.txt log, the rest from the screen when you press {read}. Neither leaves your computer."),
+            format!(
+                "Time comes from the game's Client.txt log, the rest from the screen when you press {read}{}. Neither leaves your computer.",
+                if self.settings.track { " or open your inventory" } else { "" }
+            ),
         );
         // Only while this tab is on screen: a hidden panel is never drawn.
         ui.ctx().request_repaint_after(Duration::from_secs(1));
@@ -1153,7 +1217,12 @@ impl App {
         let (xp, gold) = self.session.as_ref().map_or((None, None), |s| (rate(s.xp), rate(s.gold)));
         if xp.is_none() && gold.is_none() {
             let read = self.settings.read.label();
-            ui.colored_label(theme::MUTED, format!("{read} twice for XP and gold"));
+            let hint = if self.settings.track {
+                "Open your inventory to track".to_owned()
+            } else {
+                format!("{read} twice for XP and gold")
+            };
+            ui.colored_label(theme::MUTED, hint);
         } else {
             let or_dash = |text: Option<String>| text.unwrap_or("-".to_owned());
             for (label, value) in
@@ -1243,6 +1312,9 @@ impl App {
             });
             hotkey_choice(ui, "read", &mut settings.read, check, |_| true);
             changed |= (check, read) != (settings.check, settings.read);
+            theme::divider(ui);
+
+            changed |= track_choice(ui, settings);
             theme::divider(ui);
 
             changed |= pad_choice(ui, &mut settings.pad, self.controller);
@@ -1903,6 +1975,7 @@ fn log_event(event: &Event) {
                 r.ritual,
                 r.error.as_ref().map(|e| format!("{e:#}"))
             ),
+            Event::Tracked { gold, xp, .. } => format!("tracked: gold {gold:?}, XP {xp:?}"),
             Event::Castles(_, Ok(castles)) =>
                 format!("castles: {:?}", castles.as_ref().map(Vec::len)),
             Event::Castles(_, Err(e)) => format!("castles {}", failed(e)),
@@ -1920,9 +1993,10 @@ fn log_event(event: &Event) {
                     "copied no item, but {} characters",
                     text.as_ref().map_or(0, |text| text.chars().count())
                 ),
-                Overlay::Pictured(Ok(picture)) =>
+                Overlay::Pictured(Ok(picture)) | Overlay::Inventory(Ok(picture)) =>
                     format!("picture of {}x{}", picture.width, picture.height),
-                Overlay::Pictured(Err(e)) => format!("picture {}", failed(e)),
+                Overlay::Pictured(Err(e)) | Overlay::Inventory(Err(e)) =>
+                    format!("picture {}", failed(e)),
                 Overlay::Controller(controller) => format!("controller: {controller:?}"),
                 Overlay::Taken(hotkey) => format!("another app has {}", hotkey.label()),
                 // Too many to be of use.
@@ -1970,6 +2044,17 @@ fn answer(
         }
     }
     client.search(league, query, unique).map(Answer::Listings)
+}
+
+/// Gold, if the inventory is open, and XP.
+fn read_inventory(picture: &Picture) -> (Option<u64>, Option<f64>) {
+    let words = picture.words().unwrap_or_else(|error| {
+        log!("text recognition failed: {error:#}");
+        Vec::new()
+    });
+    let open = scan::inventory_open(picture, &words);
+    log!("text recognition: {} words, inventory open: {open}", words.len());
+    (open.then(|| scan::gold(picture, &words)).flatten(), scan::xp(picture))
 }
 
 /// Reads and prices everything recognised in one picture. Takes about a third of a second.
@@ -2169,6 +2254,34 @@ fn gains(ui: &mut egui::Ui, session: &Session, maps: usize, read: &str) {
         let rate = (time >= session::MIN_GAP).then(|| profit / time.as_secs_f64() * 3600.0);
         row(ui, "Stash", profit, rate, divine_change);
     }
+}
+
+/// Turns reading by itself on and off, and says what it does. GGG wants the player to know.
+fn track_choice(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
+    let before = (settings.track, settings.inventory);
+    if theme::gem_toggle(ui, settings.track, "Track gold and XP of each map by itself") {
+        settings.track = !settings.track;
+    }
+    if settings.track {
+        ui.horizontal(|ui| {
+            ui.label("My key for the inventory in the game");
+            let menu = egui::ComboBox::from_id_salt("inventory")
+                .width(60.0)
+                .selected_text(settings::key_name(settings.inventory))
+                .show_ui(ui, |ui| {
+                    for key in settings::keys(settings::MODIFIERS[0].0) {
+                        ui.selectable_value(&mut settings.inventory, key, settings::key_name(key));
+                    }
+                });
+            theme::polish(ui, &menu.response);
+        });
+    }
+    let key = settings::key_name(settings.inventory);
+    ui.colored_label(
+        theme::MUTED,
+        format!("Each time you press {key} in the game, the app takes one picture, reads your gold and XP from it, and throws it away. Open your inventory once per map, before you leave it, for exact numbers."),
+    );
+    before != (settings.track, settings.inventory)
 }
 
 /// Weakest first.
@@ -2399,6 +2512,7 @@ fn config(settings: &Settings) -> overlay::Config {
         check: settings.check,
         read: settings.read,
         pad: settings.pad,
+        inventory: settings.track.then_some(settings.inventory),
         side: settings.side,
         size: settings.size,
         opacity: settings.opacity,

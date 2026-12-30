@@ -1,5 +1,8 @@
 //! Time spent per map, read from the game's own log file, and gains between readings of the screen.
-use crate::stash::{Stack, unix_time};
+use crate::{
+    overlay::ticks,
+    stash::{Stack, unix_time},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -18,6 +21,44 @@ pub struct Run {
     pub name: String,
     pub level: u32,
     time: Duration,
+    pub xp: Option<Share>,
+    pub gold: Option<Share>,
+}
+
+/// What a map gave.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Share {
+    pub amount: f64,
+    /// Several maps were run between two readings, so this is a guess by time spent.
+    pub guess: bool,
+}
+
+/// Less time than this in a map between two readings is walking out, not playing.
+const MOMENT: Duration = Duration::from_secs(10);
+
+/// Divides a gain between the maps played since the last reading, whose times `before` holds.
+fn divide(
+    runs: &mut [Run],
+    times: &[Duration],
+    before: &[Duration],
+    gain: f64,
+    of: fn(&mut Run) -> &mut Option<Share>,
+) {
+    let spent = |i: usize| times[i].saturating_sub(before.get(i).copied().unwrap_or_default());
+    let most = (0..times.len()).map(spent).max().unwrap_or_default();
+    // In town or hideout only: nothing to do with a map.
+    if most.is_zero() {
+        return;
+    }
+    let played: Vec<_> = (0..times.len())
+        .filter(|&i| !spent(i).is_zero() && (spent(i) >= MOMENT || most < MOMENT))
+        .collect();
+    let total: Duration = played.iter().map(|&i| spent(i)).sum();
+    for &i in &played {
+        let share = of(&mut runs[i]).get_or_insert_default();
+        share.amount += gain * spent(i).as_secs_f64() / total.as_secs_f64();
+        share.guess |= played.len() > 1;
+    }
 }
 
 /// The least time between two readings that gives a usable hourly rate.
@@ -151,6 +192,9 @@ pub struct Session {
     /// In levels, so 0.5 is half of an XP bar.
     pub xp: Option<Gain>,
     /// Levels each character near the player gained since the last XP reading.
+    /// Time spent in each map when gold and XP were last read.
+    gold_times: Vec<Duration>,
+    xp_times: Vec<Duration>,
     level_ups: HashMap<String, u32>,
     /// The last level logged for each character, party members included.
     pub levels: BTreeMap<String, u32>,
@@ -170,6 +214,8 @@ impl Session {
             profit_before: Profit::default(),
             gold: None,
             xp: None,
+            gold_times: Vec::new(),
+            xp_times: Vec::new(),
             level_ups: HashMap::new(),
             levels: BTreeMap::new(),
         };
@@ -188,7 +234,7 @@ impl Session {
         let current = self.current.map(|(i, since)| (self.runs.swap_remove(i), since));
         self.runs.clear();
         self.current = current.map(|(run, since)| {
-            self.runs.push(Run { time: Duration::ZERO, ..run });
+            self.runs.push(Run { time: Duration::ZERO, xp: None, gold: None, ..run });
             (0, since)
         });
         self.started = Instant::now();
@@ -200,6 +246,23 @@ impl Session {
         let tabs = tabs.into_iter().map(|(name, (stacks, _))| (name, (stacks, 0))).collect();
         self.profit = Profit { tabs, ..Profit::default() };
         self.profit_before = self.profit.clone();
+    }
+
+    /// The first map starts the session. The log may be read some time after the player entered it.
+    fn begin(&mut self, ago: Duration) {
+        let now = Instant::now();
+        self.started = now.checked_sub(ago).unwrap_or(now);
+        self.started_at = unix_time().saturating_sub(ago.as_secs());
+        // What happened in the hideout before is not part of it.
+        for gain in [&mut self.gold, &mut self.xp].into_iter().flatten() {
+            gain.last.0 = self.started;
+            gain.first = gain.last;
+        }
+    }
+
+    /// Whether there was a map yet.
+    pub fn begun(&self) -> bool {
+        !self.runs.is_empty()
     }
 
     pub fn record_stash(&mut self, tab: &str, stacks: &[Stack]) {
@@ -239,8 +302,23 @@ impl Session {
 
     /// Adds what was read from the screen: the gold owned and how full the XP bar is, 0 to 1.
     /// `player` is the name of the player's character, empty if unknown.
-    pub fn record(&mut self, at: Instant, gold: Option<u64>, xp: Option<f64>, player: &str) {
+    pub fn record(
+        &mut self,
+        at: Instant,
+        gold: Option<u64>,
+        xp: Option<f64>,
+        player: &str,
+        now: u32,
+    ) {
+        let mut times: Vec<_> = self.runs(now).map(|(_, time, _)| time).collect();
+        times.reverse();
         if let Some(gold) = gold {
+            let gained = self.gold.map_or(0.0, |before| gold as f64 - before.last.1);
+            // Less gold than before was spent, which says nothing about the maps.
+            if gained > 0.0 {
+                divide(&mut self.runs, &times, &self.gold_times, gained, |run| &mut run.gold);
+            }
+            self.gold_times.clone_from(&times);
             Gain::record(&mut self.gold, at, gold as f64);
         }
         if let Some(xp) = xp {
@@ -254,6 +332,10 @@ impl Session {
                 gained += f64::from(self.level_ups.values().copied().max().unwrap_or(0));
             }
             self.level_ups.clear();
+            if self.xp.is_some() {
+                divide(&mut self.runs, &times, &self.xp_times, gained, |run| &mut run.xp);
+            }
+            self.xp_times = times;
             Gain::record(&mut self.xp, at, before + gained);
         }
     }
@@ -304,6 +386,9 @@ impl Session {
                 return;
             }
             let same = self.runs.iter().position(|r| r.area == area && r.seed == seed);
+            if self.runs.is_empty() {
+                self.begin(elapsed(time, ticks()));
+            }
             let index = same.unwrap_or_else(|| {
                 self.runs.push(Run {
                     area: area.to_owned(),
@@ -311,6 +396,8 @@ impl Session {
                     name: area.to_owned(),
                     level,
                     time: Duration::ZERO,
+                    xp: None,
+                    gold: None,
                 });
                 self.runs.len() - 1
             });
@@ -460,13 +547,13 @@ mod tests {
         let mut s = session(&[]);
         let start = Instant::now();
         let minutes = |m: u64| start + Duration::from_secs(m * 60);
-        s.record(start, Some(1000), Some(0.5), "");
+        s.record(start, Some(1000), Some(0.5), "", 0);
         assert_eq!(s.gold.unwrap().per_hour(), None);
         // Dying costs XP.
-        s.record(minutes(10), None, Some(0.4), "");
+        s.record(minutes(10), None, Some(0.4), "", 0);
         assert!((s.xp.unwrap().total() + 0.1).abs() < 1e-9);
         s.apply("2026/04/26 09:00:00 1 x [INFO Client 1] : Hero (Witch) is now level 80");
-        s.record(minutes(30), Some(4000), Some(0.25), "");
+        s.record(minutes(30), Some(4000), Some(0.25), "", 0);
         assert!((s.xp.unwrap().total() - 0.75).abs() < 1e-9);
         assert!((s.xp.unwrap().per_hour().unwrap() - 1.5).abs() < 1e-9);
         assert_eq!(s.gold.unwrap().per_hour(), Some(6000.0));
@@ -484,16 +571,16 @@ mod tests {
         };
         // From before the first reading, so not a gain.
         level_up(&mut s, "Hero", 79);
-        s.record(Instant::now(), None, Some(0.2), "Hero");
+        s.record(Instant::now(), None, Some(0.2), "Hero", 0);
         assert_eq!(s.xp.unwrap().total(), 0.0);
         level_up(&mut s, "Hero", 80);
         level_up(&mut s, "Friend", 90);
         level_up(&mut s, "Friend", 91);
-        s.record(Instant::now(), None, Some(0.3), "Hero");
+        s.record(Instant::now(), None, Some(0.3), "Hero", 0);
         assert!((s.xp.unwrap().total() - 1.1).abs() < 1e-9);
         // A death while a friend gains a level.
         level_up(&mut s, "Friend", 92);
-        s.record(Instant::now(), None, Some(0.2), "Hero");
+        s.record(Instant::now(), None, Some(0.2), "Hero", 0);
         assert!((s.xp.unwrap().total() - 1.0).abs() < 1e-9);
         s.reset();
         assert_eq!(s.levels, BTreeMap::from([("Friend".into(), 92), ("Hero".into(), 80)]));
@@ -575,5 +662,70 @@ mod tests {
         s.update().unwrap();
         assert_eq!(times(&s, 5000), [("MapC".into(), 1), ("MapB".into(), 3)]);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn starts_with_the_first_map() {
+        let minute = Duration::from_secs(60);
+        let enter = |area: &str, at: u32| {
+            format!(
+                r#"2026/04/26 09:00:00 {at} 2caa22d2 [DEBUG Client 1] Generating level 79 area "{area}" with seed 1"#
+            )
+        };
+        let mut s = session(&[&enter("HideoutFelled", 0)]);
+        let earlier = s.started.checked_sub(60 * minute).unwrap();
+        s.started = earlier;
+        s.record(earlier, Some(5000), None, "", 0);
+        s.record(earlier + minute, Some(1000), None, "", 0);
+        assert!(!s.begun());
+        // Entered 2 minutes ago, but only read now.
+        s.apply(&enter("MapA", ticks().wrapping_sub(120_000)));
+        assert!(s.begun());
+        assert_eq!(s.started.elapsed().as_secs() / 10, 12);
+        s.record(Instant::now(), Some(1500), None, "", ticks());
+        let gold = s.gold.unwrap();
+        assert_eq!((gold.total(), gold.per_hour().unwrap().round() / 100.0), (500.0, 150.0));
+        // The next map belongs to the same session.
+        s.apply(&enter("MapB", ticks()));
+        assert_eq!(s.started.elapsed().as_secs() / 10, 12);
+    }
+
+    #[test]
+    fn divides_gains_between_maps() {
+        let enter = |area: &str, seed: u32, at: u32| {
+            format!(
+                r#"2026/04/26 09:00:00 {at} 2caa22d2 [DEBUG Client 1] Generating level 79 area "{area}" with seed {seed}"#
+            )
+        };
+        let mut s = session(&[&enter("MapA", 1, 0)]);
+        let read = |s: &mut Session, gold, xp, at| {
+            s.record(Instant::now(), Some(gold), Some(xp), "", at);
+        };
+        let gains = |s: &Session| -> Vec<_> {
+            let share = |share: Option<Share>| share.map(|s| (s.amount.round() as i64, s.guess));
+            let mut runs: Vec<_> =
+                s.runs.iter().map(|run| (share(run.gold), run.xp.map(|x| x.guess))).collect();
+            runs.reverse();
+            runs
+        };
+        read(&mut s, 1000, 0.1, 0);
+        assert_eq!(gains(&s), [(None, None)]);
+        read(&mut s, 1500, 0.2, 100_000);
+        assert_eq!(gains(&s), [(Some((500, false)), Some(false))]);
+        // 5 seconds to walk out, then gold spent in the hideout, then a whole map.
+        s.apply(&enter("HideoutFelled", 1, 105_000));
+        read(&mut s, 200, 0.2, 200_000);
+        s.apply(&enter("MapB", 2, 300_000));
+        read(&mut s, 900, 0.3, 400_000);
+        assert_eq!(gains(&s)[0], (Some((700, false)), Some(false)));
+        assert_eq!(gains(&s)[1], (Some((500, false)), Some(false)));
+        s.apply(&enter("MapC", 3, 500_000));
+        s.apply(&enter("MapD", 4, 900_000));
+        read(&mut s, 1700, 0.4, 1_000_000);
+        // 100 s more in the second map, 400 s in the third, 100 s in the fourth.
+        let gold: Vec<_> = gains(&s).into_iter().map(|(gold, _)| gold.unwrap()).collect();
+        assert_eq!(gold, [(133, true), (533, true), (833, true), (500, false)]);
+        s.reset();
+        assert_eq!(gains(&s), [(None, None)]);
     }
 }
