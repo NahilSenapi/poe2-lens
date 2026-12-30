@@ -5,6 +5,7 @@ mod guide;
 mod item;
 #[macro_use]
 mod log;
+mod market;
 mod overlay;
 mod playstation;
 mod scan;
@@ -19,13 +20,14 @@ use anyhow::Context;
 use castles::Castle;
 use eframe::egui::{self, Align, Color32, Frame, Layout, RichText, vec2};
 use item::{Db, Item};
+use market::Market;
 use overlay::Window;
 use screen::Picture;
 use session::{Gain, Session, Summary};
 use settings::{Controller, Hotkey, Pad, Settings, Side};
 use stash::{Stack, Tracker};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -64,6 +66,8 @@ enum Event {
     },
     /// Carries the league. `None` if it has no castles.
     Castles(String, anyhow::Result<Option<Vec<Castle>>>),
+    /// Carries the league, its exchange prices, and when they were loaded.
+    Prices(String, anyhow::Result<(HashMap<String, Quote>, Instant)>),
     /// The newest version, `None` if GitHub shows none.
     Update(anyhow::Result<Option<String>>),
 }
@@ -100,6 +104,7 @@ enum Request {
         picture: Picture,
     },
     Castles(String),
+    Prices(String),
     Update,
 }
 
@@ -116,9 +121,10 @@ enum Update {
 }
 
 /// The dashboard's pages, as listed in its menu.
-const PAGES: [(Tab, &str); 8] = [
+const PAGES: [(Tab, &str); 9] = [
     (Tab::Home, "Home"),
     (Tab::Price, "Price check"),
+    (Tab::Market, "Market"),
     (Tab::Stash, "Stash"),
     (Tab::Session, "Session"),
     (Tab::Guide, "Leveling guide"),
@@ -140,6 +146,7 @@ fn with_profit<T>(columns: &[T]) -> &[T] {
 enum Tab {
     Home,
     Price,
+    Market,
     Stash,
     Session,
     Guide,
@@ -204,6 +211,7 @@ struct App {
     castles_asked: Option<(String, Instant)>,
     /// The answer to that. `None` while waiting for it.
     castles: Option<anyhow::Result<Option<Vec<Castle>>>>,
+    market: Market,
     update: Update,
 }
 
@@ -253,6 +261,7 @@ impl App {
                     Request::Read { .. } => "read picture",
                     Request::Track { .. } => "read inventory",
                     Request::Castles(_) => "load castles",
+                    Request::Prices(_) => "load prices",
                     Request::Update => "look for an update",
                 };
                 let started = Instant::now();
@@ -271,6 +280,10 @@ impl App {
                     Request::Castles(league) => {
                         let castles = client.castles(&league);
                         Event::Castles(league, castles)
+                    }
+                    Request::Prices(league) => {
+                        let prices = client.market(&league);
+                        Event::Prices(league, prices)
                     }
                     Request::Update => Event::Update(client.newest_version()),
                 };
@@ -328,6 +341,7 @@ impl App {
             search_number: 0,
             castles_asked: None,
             castles: None,
+            market: Market::default(),
             update: Update::NotAsked,
         })
     }
@@ -435,6 +449,16 @@ impl App {
                     self.castles = Some(castles);
                 }
             }
+            Event::Prices(league, prices) if league == self.market.league => {
+                self.market.asked = false;
+                match prices {
+                    Ok((prices, loaded)) => {
+                        (self.market.prices, self.market.loaded) = (prices, Some(loaded));
+                    }
+                    Err(error) => self.market.error = Some(format!("{error:#}")),
+                }
+            }
+            Event::Prices(..) => {}
         }
     }
 
@@ -813,7 +837,7 @@ impl App {
         }
     }
 
-    fn exchange(&self, ui: &mut egui::Ui, Quote { price, trend }: Quote) {
+    fn exchange(&self, ui: &mut egui::Ui, Quote { price, trend, .. }: Quote) {
         let stack = self.item.as_ref().and_then(|item| item.stack).unwrap_or(1);
         ui.vertical_centered(|ui| {
             ui.label("Currency exchange price");
@@ -829,6 +853,116 @@ impl App {
             }
             ui.colored_label(theme::MUTED, "From poe.ninja, up to an hour old");
         });
+    }
+
+    fn market_tab(&mut self, ui: &mut egui::Ui) {
+        if self.league.is_empty() {
+            theme::section(ui, |ui| waiting(ui, "Loading the leagues"));
+            return;
+        }
+        let market = &mut self.market;
+        if market.league != self.league {
+            let search = std::mem::take(&mut market.search);
+            *market = Market { league: self.league.clone(), search, ..Market::default() };
+        }
+        // The dashboard also draws itself while it is hidden.
+        if self.hotkeys.dashboard_shown() {
+            if market.is_stale() {
+                market.asked = true;
+                let _ = self.requests.send(Request::Prices(self.league.clone()));
+            }
+            // Keeps the age right, and the prices fresh.
+            ui.ctx().request_repaint_after(Duration::from_secs(60));
+        }
+
+        theme::title(ui, &["Market"], theme::TEXT);
+        if let Some(error) = &market.error {
+            let mut again = false;
+            theme::section(ui, |ui| {
+                ui.colored_label(theme::ERROR, error);
+                again = theme::main_button(ui, true, "Try again").clicked();
+            });
+            if again {
+                market.error = None;
+                ui.ctx().request_repaint();
+            }
+        }
+        let Some(loaded) = market.loaded else {
+            if market.asked {
+                theme::section(ui, |ui| waiting(ui, "Loading the prices"));
+            }
+            return;
+        };
+        ui.horizontal(|ui| {
+            if let Some(divine) = market.prices.get("Divine Orb") {
+                let rate = format!("1 divine = {} exalted", thousands(divine.price.exalted));
+                ui.label(theme::bold(rate, 18.0));
+            }
+            let loaded = match loaded.elapsed().as_secs() {
+                0..60 => "Loaded just now".to_owned(),
+                seconds => format!("Loaded {} ago", age(seconds)),
+            };
+            ui.colored_label(theme::MUTED, format!("{loaded}, from poe.ninja"));
+        });
+        let search = egui::TextEdit::singleline(&mut market.search)
+            .hint_text("Search for an item...")
+            .desired_width(f32::INFINITY);
+        ui.add(search);
+        ui.add_space(4.0);
+
+        let market = &self.market;
+        let favourites = &self.settings.favourites;
+        let mut clicked = None;
+        if market.search.trim().is_empty() {
+            theme::section(ui, |ui| {
+                ui.label("Favourites");
+                if favourites.is_empty() {
+                    let hint = "Search for an item and click its gem to keep it here.";
+                    ui.colored_label(theme::MUTED, hint);
+                    return;
+                }
+                let mut rows: Vec<_> = favourites
+                    .iter()
+                    .map(|name| (name.as_str(), market.prices.get(name).copied()))
+                    .collect();
+                let worth = |quote: Option<Quote>| quote.map_or(-1.0, |q| q.price.divine);
+                rows.sort_by(|a, b| worth(b.1).total_cmp(&worth(a.1)));
+                clicked = market_rows(ui, "favourites", &rows, favourites);
+            });
+            ui.add_space(4.0);
+            let [rising, falling] = market.movers();
+            ui.columns(2, |columns| {
+                for (ui, (label, movers)) in
+                    columns.iter_mut().zip([("Rising", rising), ("Falling", falling)])
+                {
+                    theme::section(ui, |ui| {
+                        ui.label(label);
+                        let rows: Vec<_> = movers.into_iter().map(|(n, q)| (n, Some(q))).collect();
+                        if rows.is_empty() {
+                            ui.colored_label(theme::MUTED, "Nothing in the last 7 days.");
+                        } else if let Some(name) = market_rows(ui, label, &rows, favourites) {
+                            clicked = Some(name);
+                        }
+                    });
+                }
+            });
+        } else {
+            theme::section(ui, |ui| {
+                let rows: Vec<_> = market.found().into_iter().map(|(n, q)| (n, Some(q))).collect();
+                if rows.is_empty() {
+                    ui.label("Nothing on the currency exchange has that in its name.");
+                    ui.colored_label(theme::MUTED, "Equipment and uniques are not sold there.");
+                } else {
+                    clicked = market_rows(ui, "found", &rows, favourites);
+                }
+            });
+        }
+        if let Some(name) = clicked {
+            if !self.settings.favourites.remove(&name) {
+                self.settings.favourites.insert(name);
+            }
+            self.save_settings();
+        }
     }
 
     /// The player's progress at a glance.
@@ -1610,6 +1744,7 @@ impl App {
             match tab {
                 Tab::Home => self.home_tab(ui),
                 Tab::Price => self.price_tab(ui),
+                Tab::Market => self.market_tab(ui),
                 Tab::Stash => self.stash_tab(ui),
                 Tab::Session => self.session_tab(ui, if dashboard { usize::MAX } else { 10 }),
                 Tab::Guide => self.guide_tab(ui),
@@ -2093,6 +2228,8 @@ fn log_event(event: &Event) {
             Event::Castles(_, Ok(castles)) =>
                 format!("castles: {:?}", castles.as_ref().map(Vec::len)),
             Event::Castles(_, Err(e)) => format!("castles {}", failed(e)),
+            Event::Prices(_, Ok((prices, _))) => format!("market: {} prices", prices.len()),
+            Event::Prices(_, Err(e)) => format!("market {}", failed(e)),
             Event::Update(Ok(newest)) => format!("newest version: {newest:?}"),
             Event::Update(Err(e)) => format!("looking for an update {}", failed(e)),
             Event::Overlay(event) => match event {
@@ -2329,6 +2466,44 @@ fn stack_rows<'a>(ui: &mut egui::Ui, stacks: impl IntoIterator<Item = &'a Stack>
             overlay::open_url(&trade::wiki_url(&stack.name));
         }
     }
+}
+
+/// Items with a gem that is set for favourites. Returns the name of the item whose gem was clicked.
+fn market_rows(
+    ui: &mut egui::Ui,
+    list: &str,
+    rows: &[(&str, Option<Quote>)],
+    favourites: &BTreeSet<String>,
+) -> Option<String> {
+    const GEM: f32 = 30.0;
+    let name_at = GEM / ui.available_width();
+    theme::row_header(ui, &[(name_at, "Item"), (0.58, "Price"), (0.82, "7 days")]);
+    let mut clicked = None;
+    for &(name, quote) in rows {
+        let price = match quote {
+            Some(quote) => theme::bold(short_price(quote.price), 15.0),
+            None => RichText::new("No price").color(theme::MUTED),
+        };
+        let trend = quote.and_then(|quote| quote.trend).map_or("-".into(), |trend| {
+            RichText::new(format!("{trend:+.0}%")).color(trend_color(trend))
+        });
+        let row = theme::row(ui, &[(name_at, name.into()), (0.58, price), (0.82, trend)]);
+        if !ui.is_rect_visible(row) {
+            continue;
+        }
+        let (gem, rest) = row.split_left_right_at_x(row.left() + GEM);
+        let click = ui.interact(rest, ui.scope_id().with((list, name)), egui::Sense::click());
+        if click.on_hover_text("Open on the wiki").clicked() {
+            overlay::open_url(&trade::wiki_url(name));
+        }
+        let gem = gem.with_min_x(gem.left() + 6.0);
+        // Not a scope, which would move the rows below.
+        let mut gem = ui.new_child(egui::UiBuilder::new().id_salt((list, name)).max_rect(gem));
+        if theme::gem_toggle(&mut gem, favourites.contains(name), "") {
+            clicked = Some(name.to_owned());
+        }
+    }
+    clicked
 }
 
 fn gains(ui: &mut egui::Ui, session: &Session, maps: usize, read: &str) {

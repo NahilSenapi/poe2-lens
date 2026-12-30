@@ -184,6 +184,7 @@ struct Shared {
 /// Lets the UI talk to the hotkey thread, which is the only one that shows and hides windows.
 pub struct Hotkeys {
     thread: u32,
+    dashboard: isize,
     shared: Arc<Mutex<Shared>>,
 }
 
@@ -227,6 +228,13 @@ impl Hotkeys {
 
     pub fn hide(&self, window: Window) {
         self.post(WM_HIDE, window as usize, 0);
+    }
+
+    /// Whether the dashboard is neither hidden nor minimised.
+    pub fn dashboard_shown(&self) -> bool {
+        let window = self.dashboard as HWND;
+        // SAFETY: no pointers; the window lives as long as the process.
+        unsafe { IsWindowVisible(window) != 0 && IsIconic(window) == 0 }
     }
 
     pub fn show_dashboard(&self, show: bool) {
@@ -423,7 +431,7 @@ pub fn start(
             run(dashboard as HWND, &mut msg, &ours, on_event);
         }
     });
-    Hotkeys { thread: rx.recv().expect("hotkey thread sends its id first"), shared }
+    Hotkeys { thread: rx.recv().expect("hotkey thread sends its id first"), dashboard, shared }
 }
 
 unsafe extern "system" fn foreground_changed(

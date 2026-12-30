@@ -28,6 +28,8 @@ On PlayStation controllers, View is the Create or Share button and LB is L1. Hot
 
 **Gold and XP of each map:** on the Session page, turn on **Track gold and XP of each map by itself**. Each time you press your inventory key, the app takes one picture of the game, reads your gold and XP, and throws the picture away. Open your inventory once per map, before you leave it, for exact numbers. Not available with a controller yet; use the shortcut above.
 
+**Market:** a page on the dashboard with the divine to exalted rate, what rose and fell most in 7 days, and a search over everything on the currency exchange. Click the gem next to an item to keep it under Favourites. Prices are from poe.ninja, up to an hour old.
+
 **Leveling guide:** in the campaign, a small window shows what to do in the zone you are in, and turns when you enter another. It knows the zone from the game's log file. Back and Next correct it. Drag it anywhere, or turn it off under Settings. It keeps one place for all your characters, and starts over when one enters the first zone.
 
 On first start, pick your league at the top left and your character in the Session page. XP per hour needs the character.

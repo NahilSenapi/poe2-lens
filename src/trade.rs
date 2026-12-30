@@ -21,7 +21,7 @@ const WIKI: &str = "https://www.poe2wiki.net/wiki/Special:Search";
 const RELEASES: &str = "https://api.github.com/repos/NahilSenapi/poe2-lens/releases/latest";
 const NINJA: &str = "https://poe.ninja/poe2/api/economy/exchange/current/overview";
 /// poe.ninja refreshes PoE 2 prices about once an hour.
-const PRICE_LIFETIME: Duration = Duration::from_secs(60 * 60);
+pub const PRICE_LIFETIME: Duration = Duration::from_secs(60 * 60);
 const DATA_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 const EXCHANGE_CATEGORIES: [&str; 15] = [
     "Currency",
@@ -95,6 +95,8 @@ pub struct Quote {
     pub price: ExchangePrice,
     /// Change against the divine orb over the last 7 days, in percent.
     pub trend: Option<f64>,
+    /// How much of it changes hands, in divine orbs. poe.ninja does not say over what time.
+    pub traded: f64,
 }
 
 pub enum Answer {
@@ -292,6 +294,13 @@ impl Client {
         Ok(&self.prices.as_ref().expect("loaded above").by_name)
     }
 
+    /// A copy of all exchange prices, and when they were loaded.
+    pub fn market(&mut self, league: &str) -> Result<(HashMap<String, Quote>, Instant)> {
+        self.exchange_prices(league)?;
+        let prices = self.prices.as_ref().expect("loaded above");
+        Ok((prices.by_name.clone(), prices.loaded))
+    }
+
     /// The version of the newest release. `None` if GitHub shows none, as for a private project.
     pub fn newest_version(&self) -> Result<Option<String>> {
         let mut response = self.agent.get(RELEASES).call().context("Cannot reach GitHub")?;
@@ -478,7 +487,8 @@ fn read_prices(
             .then(|| Some(factor(line)? * growth.get(line["maxVolumeCurrency"].as_str()?)?))
             .flatten()
             .map(|factor| (factor - 1.0) * 100.0);
-        Some(((*name).to_owned(), Quote { price, trend }))
+        let traded = line["volumePrimaryValue"].as_f64().unwrap_or(0.0) * divine;
+        Some(((*name).to_owned(), Quote { price, trend, traded }))
     }));
 }
 
@@ -758,7 +768,7 @@ mod tests {
                 { "id": "chaos", "name": "Chaos Orb" }, { "id": "divine", "name": "Divine Orb" },
             ],
             "lines": [
-                { "id": "omen", "primaryValue": 0.5, "maxVolumeCurrency": "chaos", "sparkline": { "totalChange": -25 } },
+                { "id": "omen", "primaryValue": 0.5, "volumePrimaryValue": 120.5, "maxVolumeCurrency": "chaos", "sparkline": { "totalChange": -25 } },
                 { "id": "chaos", "primaryValue": 0.1, "maxVolumeCurrency": "divine", "sparkline": { "totalChange": 100 } },
                 { "id": "divine", "primaryValue": 1, "maxVolumeCurrency": "chaos", "sparkline": { "totalChange": -50 } },
                 { "id": "unknown", "primaryValue": 1 },
@@ -770,7 +780,16 @@ mod tests {
         assert_eq!(prices.len(), 3);
         assert_eq!((prices["Chaos Orb"].trend, prices["Divine Orb"].trend), (Some(100.0), None));
         let price = ExchangePrice { divine: 0.5, exalted: 200.0 };
-        assert_eq!(prices["Omen of Chance"], Quote { price, trend: Some(50.0) });
+        assert_eq!(prices["Omen of Chance"], Quote { price, trend: Some(50.0), traded: 120.5 });
+        assert_eq!(prices["Chaos Orb"].traded, 0.0);
+        // Everything is in the primary currency, which is not always the divine orb.
+        let overview = json!({
+            "core": { "primary": "exalted", "rates": { "divine": 0.0025 } },
+            "items": [{ "id": "omen", "name": "Omen of Chance" }],
+            "lines": [{ "id": "omen", "primaryValue": 200, "volumePrimaryValue": 40_000 }],
+        });
+        read_prices(&overview, &mut prices, &mut growth);
+        assert_eq!(prices["Omen of Chance"], Quote { price, trend: None, traded: 100.0 });
     }
 
     #[test]

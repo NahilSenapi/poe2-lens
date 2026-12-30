@@ -9,8 +9,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 const FILE: &str = "settings.json";
 
 /// Modifier keys on offer. Without one, only function keys are, or typing would trigger it.
-pub const MODIFIERS: [(u32, &str); 4] =
-    [(MOD_CONTROL, "Ctrl+"), (MOD_ALT, "Alt+"), (MOD_CONTROL | MOD_SHIFT, "Ctrl+Shift+"), (0, "")];
+pub const MODIFIERS: [(u32, &str); 5] = [
+    (MOD_CONTROL, "Ctrl+"),
+    (MOD_ALT, "Alt+"),
+    (MOD_CONTROL | MOD_SHIFT, "Ctrl+Shift+"),
+    (MOD_CONTROL | MOD_ALT, "Ctrl+Alt+"),
+    (0, ""),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Hotkey {
@@ -118,6 +123,8 @@ pub struct Settings {
     pub opacity: u8,
     /// Waystone mods to warn about, with "#" for numbers.
     pub deadly: BTreeSet<String>,
+    /// Names of the items to keep on the Market page.
+    pub favourites: BTreeSet<String>,
     /// The name of the character being played, empty until chosen.
     pub character: String,
     /// That character's level, 0 until known.
@@ -155,6 +162,7 @@ impl Default for Settings {
             size: 1.0,
             opacity: 100,
             deadly: BTreeSet::new(),
+            favourites: BTreeSet::new(),
             character: String::new(),
             level: 0,
             tracker: true,
@@ -210,11 +218,14 @@ mod tests {
         assert_eq!(settings.check.label(), "Ctrl+D");
         assert_eq!(settings.read.label(), "Ctrl+Shift+D");
         assert_eq!(Hotkey { modifiers: 0, key: VK_F11 }.label(), "F11");
+        let three = Hotkey { modifiers: MOD_CONTROL | MOD_ALT, ..settings.check };
+        assert_eq!(three.label(), "Ctrl+Alt+D");
         assert!(keys(0).all(|key| key_name(key).len() > 1));
         assert!(keys(MOD_CONTROL).all(|key| key_name(key) != "C"));
         // Settings saved by an older version lack the newer fields.
         let old: Settings = serde_json::from_str(r#"{"size":1.15}"#).unwrap();
         assert_eq!((old.size, old.check), (1.15, settings.check));
+        assert!(old.favourites.is_empty());
         let old = r#"{"size":1.15,"places":[null,null,[5,6],null,[7,8]]}"#;
         let old: Settings = serde_json::from_str(old).unwrap();
         assert_eq!(old.places, [None, None, Some((5, 6)), None, Some((7, 8)), None]);

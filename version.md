@@ -9,6 +9,11 @@ This project uses [Semantic Versioning](https://semver.org): MAJOR.MINOR.PATCH.
 While the version is 0.x, a MINOR release may also break things.
 The version number lives in `Cargo.toml`. Add an entry here for each one; `release.ps1` checks for it.
 
+## 0.8.0 (2026-12-30)
+
+- Market page on the dashboard: the divine to exalted rate, your favourite items, what rose and fell most in 7 days, and a search over everything on the currency exchange
+- Hotkeys can use Ctrl+Alt, such as Ctrl+Alt+D for a price check. Choose it under Settings
+
 ## 0.7.0 (2026-12-30)
 
 - A leveling guide for all six acts that turns to the zone you enter: what to do, what it gives, what is optional, and tips. It shows in a small window in campaign zones only, and as a page in the dashboard
