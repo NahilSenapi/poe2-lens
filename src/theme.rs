@@ -362,6 +362,27 @@ fn drop_shadow(painter: &Painter, rect: Rect) {
     painter.add(shadow.as_shape(rect.shrink2(vec2(8.0, 0.0)), CornerRadius::same(6)));
 }
 
+/// A round picture in a gold ring. Shows its middle, where the class portraits have their figure.
+pub fn medallion(ui: &mut Ui, picture: &egui::TextureHandle) {
+    const RADIUS: f32 = 56.0;
+    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(2.0 * RADIUS + 10.0), Sense::hover());
+    let painter = ui.painter();
+    let center = rect.center();
+    let round = Rect::from_center_size(center, egui::Vec2::splat(2.0 * RADIUS));
+    let color = Color32::from_black_alpha(190);
+    let shadow = egui::Shadow { offset: [0, 5], blur: 12, spread: 0, color };
+    painter.add(shadow.as_shape(round, CornerRadius::same(RADIUS as u8)));
+    let part = Rect::from_center_size(pos2(0.5, 0.4), egui::Vec2::splat(0.6));
+    egui::Image::new(picture).uv(part).corner_radius(RADIUS as u8).paint_at(ui, round);
+    let ring = |radius: f32| -> Vec<Pos2> {
+        let turn = |i: u8| std::f32::consts::TAU * f32::from(i) / 64.0;
+        (0..64).map(|i| center + radius * egui::Vec2::angled(turn(i))).collect()
+    };
+    wire(painter, &ring(RADIUS), 3.0, GOLD, true);
+    painter.circle_stroke(center, RADIUS - 4.0, Stroke::new(1.0, GOLD_DIM));
+    gem(painter, center + vec2(0.0, RADIUS), 5.0);
+}
+
 /// The shine of a polished, slightly rounded face: a bright upper part that stops sharply, a dark
 /// lower one, and a little light coming back from below.
 fn gloss(painter: &Painter, rect: Rect, strength: u8) {

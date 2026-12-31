@@ -127,6 +127,8 @@ pub struct Settings {
     pub favourites: BTreeSet<String>,
     /// The name of the character being played, empty until chosen.
     pub character: String,
+    /// That character's class or ascendancy, empty until the game's log names it.
+    pub class: String,
     /// That character's level, 0 until known.
     pub level: u32,
     /// Whether the small tracker is shown during play.
@@ -163,6 +165,7 @@ impl Default for Settings {
             deadly: BTreeSet::new(),
             favourites: BTreeSet::new(),
             character: String::new(),
+            class: String::new(),
             level: 0,
             tracker: true,
             guide: true,

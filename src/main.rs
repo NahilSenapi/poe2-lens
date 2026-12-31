@@ -17,6 +17,7 @@ mod settings;
 mod stash;
 mod theme;
 mod trade;
+mod tray;
 
 use anyhow::Context;
 use castles::Castle;
@@ -60,6 +61,8 @@ const ROLLS: [(f64, &str); 3] = [(1.0, "Same rolls"), (0.9, "Broad (-10%)"), (0.
 enum Event {
     Loaded(anyhow::Result<(Vec<String>, Db)>),
     Overlay(overlay::Event),
+    /// What the player chose at the icon next to the clock.
+    Tray(tray::Choice),
     /// Carries the number of the search it answers, so late answers can be dropped.
     Found(u64, anyhow::Result<Answer>),
     Read(Reading),
@@ -416,6 +419,12 @@ impl App {
         });
         let _ = requests.send(Request::Load);
 
+        let (tx, ctx) = (event_tx.clone(), cc.egui_ctx.clone());
+        tray::start(move |choice| {
+            let _ = tx.send(Event::Tray(choice));
+            ctx.request_repaint();
+        });
+
         let ctx = cc.egui_ctx.clone();
         let settings = Settings::load();
         log_start(cc, &settings);
@@ -502,6 +511,8 @@ impl App {
                 }
                 self.store_session();
             }
+            Event::Tray(tray::Choice::Open) => self.hotkeys.show_dashboard(true),
+            Event::Tray(tray::Choice::Quit) => self.quitting = true,
             Event::Overlay(overlay::Event::Closed) => {
                 self.store_session();
                 // Its clock would go on.
@@ -1450,13 +1461,34 @@ impl App {
             // Rarely if it cannot be seen during play: this also runs while the dashboard is hidden.
             let pause = if self.settings.second_screen { 1 } else { 10 };
             ui.ctx().request_repaint_after(Duration::from_secs(pause));
+            // Kept in the settings, as the log only names it when the character gains a level.
+            let class = session.classes.get(&self.settings.character);
+            if let Some(class) = class.filter(|class| **class != self.settings.class) {
+                self.settings.class = class.clone();
+                self.save_settings();
+            }
         }
-        let level = format!("Level {}", self.settings.level);
-        match (self.settings.character.as_str(), self.settings.level) {
-            ("", 0) => theme::title(ui, &["Your progress"], theme::TEXT),
-            ("", _) => theme::title(ui, &[&level], theme::TEXT),
-            (name, 0) => theme::title(ui, &[name], theme::TEXT),
-            (name, _) => theme::title(ui, &[name, &level], theme::TEXT),
+        let class = self.settings.class.as_str();
+        let portrait = pictures::portrait(class).and_then(|at| self.pictures.get(ui.ctx(), &at));
+        let level = format!("Level {} {class}", self.settings.level);
+        let title =
+            |ui: &mut egui::Ui| match (self.settings.character.as_str(), self.settings.level) {
+                ("", 0) => theme::title(ui, &["Your progress"], theme::TEXT),
+                ("", _) => theme::title(ui, &[level.trim_end()], theme::TEXT),
+                (name, 0) => theme::title(ui, &[name], theme::TEXT),
+                (name, _) => theme::title(ui, &[name, level.trim_end()], theme::TEXT),
+            };
+        match portrait {
+            Some(portrait) => {
+                ui.horizontal(|ui| {
+                    theme::medallion(ui, portrait);
+                    ui.vertical(|ui| {
+                        ui.add_space(14.0);
+                        title(ui);
+                    });
+                });
+            }
+            None => title(ui),
         }
         let current = self.session.as_ref().map(|s| s.summary(overlay::ticks()));
         let started = current.as_ref().map(|s| s.started);
@@ -2197,7 +2229,7 @@ impl App {
             ui.label("Credits");
             ui.colored_label(
                 theme::MUTED,
-                "Prices from poe.ninja and the official trade site. Stash layout from saxe78/poe2pricer, digits from exalteye-poe2/exalt-eye and nokranger/poe-price-check, leveling guide from domistae/poe2-leveling with zone ids from Lailloken/Exile-UI (all MIT). Alegreya fonts by Juan Pablo del Peral (Open Font License).",
+                "Prices from poe.ninja and the official trade site. Class portraits from poe2db.tw. Stash layout from saxe78/poe2pricer, digits from exalteye-poe2/exalt-eye and nokranger/poe-price-check, leveling guide from domistae/poe2-leveling with zone ids from Lailloken/Exile-UI (all MIT). Alegreya fonts by Juan Pablo del Peral (Open Font License).",
             );
             // Grinding Gear Games asks for this sentence.
             ui.colored_label(theme::MUTED, NOT_AFFILIATED);
@@ -2332,12 +2364,12 @@ impl App {
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                     if theme::key(ui, "Quit").clicked() {
                         self.quitting = true;
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                        ui.ctx().request_repaint();
                     }
                     ui.set_max_width(MENU - 34.0);
                     ui.colored_label(
                         theme::MUTED,
-                        "Closing this window keeps the app ready for the game. Start the app again to bring it back.",
+                        "Closing this window keeps the app in the system tray, ready for the game. Click its icon next to the clock to bring it back.",
                     );
                 });
             });
@@ -2370,7 +2402,7 @@ impl App {
             ui.add(egui::Label::new(name).selectable(false));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if theme::close(ui)
-                    .on_hover_text("Close; the app stays ready for the game")
+                    .on_hover_text("Close; the app stays in the system tray")
                     .clicked()
                 {
                     self.hotkeys.show_dashboard(false);
@@ -2434,7 +2466,9 @@ impl eframe::App for Shared {
         if news {
             repaint_open(ctx, &app, Duration::ZERO);
         }
-        if ctx.input(|input| input.viewport().close_requested()) && !app.quitting {
+        if app.quitting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             app.hotkeys.show_dashboard(false);
         }
@@ -2442,6 +2476,7 @@ impl eframe::App for Shared {
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.app().store_session();
+        tray::remove();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
@@ -2750,6 +2785,7 @@ fn log_event(event: &Event) {
             Event::Prices(_, Err(e)) => format!("market {}", failed(e)),
             Event::Update(Ok(newest)) => format!("newest version: {newest:?}"),
             Event::Update(Err(e)) => format!("looking for an update {}", failed(e)),
+            Event::Tray(choice) => format!("tray: {choice:?}"),
             Event::Overlay(event) => match event {
                 Overlay::Game(log) =>
                     format!("game found, its log {} exists: {}", log.display(), log.exists()),
@@ -3298,6 +3334,7 @@ fn xp_penalty(ui: &mut egui::Ui, session: &Session, settings: &mut Settings) -> 
                     for (name, level) in &session.levels {
                         if ui.selectable_label(settings.character == *name, name).clicked() {
                             (settings.character, settings.level) = (name.clone(), *level);
+                            settings.class = session.classes.get(name).cloned().unwrap_or_default();
                         }
                     }
                 });

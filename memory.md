@@ -137,6 +137,11 @@ The official API offers none of this for PoE 2 (see above), so Ctrl+Shift+D (gol
 - Full LTO with one codegen unit: a release build takes about 3 minutes, for a 10% smaller exe.
 - Runs on an AMD processor and graphics card (Ryzen 9 7900X, Radeon RX 7800 XT) according to a tester's log.
 
+## Class portrait
+
+- Downloaded from poe2db.tw's picture server at run time, like item pictures; the artwork is the game's, so never put it in the repo. File names are the game's internal ones (`pictures::portrait`), checked 2026-12-31. The eight older classes have none before an ascendancy.
+- The class comes from "NAME (Class) is now level N" in the game's log and is kept in the settings. After ascending, it changes at the next level.
+
 ## Icon
 
 - Made with the user's Gemini on 2026-12-30 from a description of our own design, not from the game's artwork. The background was cut out and the small sizes sharpened.

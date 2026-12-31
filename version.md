@@ -9,6 +9,11 @@ This project uses [Semantic Versioning](https://semver.org): MAJOR.MINOR.PATCH.
 While the version is 0.x, a MINOR release may also break things.
 The version number lives in `Cargo.toml`. Add an entry here for each one; `release.ps1` checks for it.
 
+## 0.10.0 (2026-12-31)
+
+- The app has an icon in the system tray, next to the clock. Closing the window leaves the app there: click the icon to open it again, or right-click it to quit
+- The Home page shows a portrait of your class or ascendancy next to your name. It appears once the game's log has named your class, which happens when you gain a level. Some classes have no portrait until you pick an ascendancy
+
 ## 0.9.0 (2026-12-31)
 
 - The price-check key also prices the rewards of an expedition (Runeshape Combinations): a small window lists them from the highest to the lowest

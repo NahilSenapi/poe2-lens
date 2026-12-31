@@ -237,6 +237,8 @@ pub struct Session {
     level_ups: HashMap<String, u32>,
     /// The last level logged for each character, party members included.
     pub levels: BTreeMap<String, u32>,
+    /// The class or ascendancy of those characters.
+    pub classes: HashMap<String, String>,
 }
 
 impl Session {
@@ -261,6 +263,7 @@ impl Session {
             xp_times: Vec::new(),
             level_ups: HashMap::new(),
             levels: BTreeMap::new(),
+            classes: HashMap::new(),
         };
         // If this fails, the panel's next `update` reports it.
         let _ = session.update();
@@ -507,11 +510,12 @@ impl Session {
             }
         } else if let Some((who, level)) =
             message.strip_prefix(": ").and_then(|text| text.split_once(" is now level "))
-            && let Some((name, _class)) = who.rsplit_once(" (")
+            && let Some((name, class)) = who.rsplit_once(" (")
             && let Ok(level) = level.trim_end().parse()
         {
             *self.level_ups.entry(name.to_owned()).or_default() += 1;
             self.levels.insert(name.to_owned(), level);
+            self.classes.insert(name.to_owned(), class.trim_end_matches(')').to_owned());
         }
     }
 
@@ -755,6 +759,16 @@ mod tests {
         assert!((s.xp.unwrap().total() - 1.0).abs() < 1e-9);
         s.reset();
         assert_eq!(s.levels, BTreeMap::from([("Friend".into(), 92), ("Hero".into(), 80)]));
+    }
+
+    #[test]
+    fn knows_the_newest_class_of_each_character() {
+        let mut s = session(&[]);
+        for who in ["Hero (Duelist)", "Friend (Witch)", "Hero (Master at Arms)"] {
+            s.apply(&format!("2026/04/26 09:00:00 1 x [INFO Client 1] : {who} is now level 40"));
+        }
+        assert_eq!(s.classes["Hero"], "Master at Arms");
+        assert_eq!(s.classes["Friend"], "Witch");
     }
 
     #[test]

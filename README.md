@@ -12,6 +12,8 @@ This is an early test version. It has only been tried briefly in the real game, 
 
 Needs Windows 10 or 11, and the game in English. Set the game's display mode to **Windowed Fullscreen** or **Windowed**, or the windows cannot appear over it.
 
+Closing the window keeps the app in the system tray, next to the clock (Windows may hide the icon behind the small arrow there). Click the icon to open the app again, or right-click it to quit.
+
 To update, quit the app and start the new file. Your settings and history stay.
 
 ## Use
@@ -62,7 +64,7 @@ Send the log privately rather than posting it in public.
 
 ## What it does and does not do
 
-It copies the item under the mouse or takes one picture of the game when you press a key (your inventory key too, if you turn on tracking), and it reads the game's log file. It does not read the game's memory or play for you. Prices come from the official trade site and poe.ninja. The trade site's search is not part of the official API, so using it is at your own risk.
+It copies the item under the mouse or takes one picture of the game when you press a key (your inventory key too, if you turn on tracking), and it reads the game's log file. It does not read the game's memory or play for you. Prices come from the official trade site and poe.ninja, and the portrait of your class on the Home page from poe2db.tw. The trade site's search is not part of the official API, so using it is at your own risk.
 
 This product isn't affiliated with or endorsed by Grinding Gear Games in any way.
 
