@@ -454,27 +454,87 @@ fn follows(a: &Word, b: &Word) -> bool {
     below.abs() < 0.6 * a.height && (-0.5 * a.height..2.0 * a.height).contains(&gap)
 }
 
+/// How many letters must be changed, added or left out to turn one into the other.
+fn mistakes(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, a) in a.chars().enumerate() {
+        let mut corner = std::mem::replace(&mut row[0], i + 1);
+        for (j, b) in b.iter().enumerate() {
+            let changed = corner + usize::from(a != *b);
+            corner = row[j + 1];
+            row[j + 1] = changed.min(corner + 1).min(row[j] + 1);
+        }
+    }
+    row[b.len()]
+}
+
+/// The one name that Windows most likely misread as `read`. Never one with a number: levels and
+/// tiers differ by a single digit.
+fn misread<'a>(read: &str, known: &HashMap<String, &'a str>) -> Option<&'a str> {
+    let limit = (read.len() / 5).min(3);
+    let names = known.iter().filter(|(_, name)| !name.contains(|c: char| c.is_ascii_digit()));
+    let mut close: Vec<_> = names
+        .filter(|(plain, _)| plain.len().abs_diff(read.len()) <= limit)
+        .map(|(plain, name)| (mistakes(read, plain), *name))
+        .filter(|(count, _)| *count <= limit)
+        .collect();
+    close.sort_unstable();
+    match close[..] {
+        [(_, name)] => Some(name),
+        [(best, name), (next, _), ..] if next >= best + 2 => Some(name),
+        _ => None,
+    }
+}
+
+/// "Stack Size: 14/5,000" is 14.
+fn stack_size(line: &[Word]) -> Option<u32> {
+    let text: String = line.iter().map(|word| word.text.as_str()).collect();
+    let count = text.split_once(':')?.1.split_once('/')?.0;
+    count.replace(['I', 'l', '|'], "1").replace([',', '.'], "").parse().ok()
+}
+
+/// Reads the line with the stack size again, enlarged: Windows leaves out long numbers in small
+/// letters. `line` is what it read of it.
+pub fn larger_stack_size(picture: &Picture, line: &[Word]) -> Option<u32> {
+    let first = line.first()?;
+    let (x, y) = (first.x - first.height, first.y - first.height);
+    let (width, height) = (first.height * 24.0, first.height * 3.0);
+    [2.0, 3.0].into_iter().find_map(|scale| {
+        let size = |length: f32| (length * scale) as usize;
+        let words = picture.cut(x, y, width, height, size(width), size(height)).words().ok()?;
+        words.chunk_by(follows).find_map(stack_size)
+    })
+}
+
 /// The item whose name is nearest to the mouse, on a line of its own like the title of the game's
-/// description. The game does not copy every item. `height` is that of the screen.
+/// description, and how many are in the stack if it says so. The game does not copy every item.
+/// `larger` reads a line again whose stack size is missing. `height` is that of the screen.
 pub fn hovered<'a>(
     words: &[Word],
     known: impl Iterator<Item = &'a str>,
     mouse: (f32, f32),
     height: usize,
-) -> Option<String> {
+    larger: impl Fn(&[Word]) -> Option<u32>,
+) -> Option<(String, Option<u32>)> {
     let known: HashMap<String, &str> = known.map(|name| (plain(name), name)).collect();
     let height = height as f32;
-    let near = |line: &[Word]| {
+    let near = words.chunk_by(follows).filter_map(|line| {
         let name: String = line.iter().map(|word| plain(&word.text)).collect();
-        let name = *known.get(&name)?;
         let (first, last) = (line.first()?, line.last()?);
         let x = (first.x + last.x + last.width) / 2.0 - mouse.0;
         let y = first.y + first.height / 2.0 - mouse.1;
         // A description opens above its item, and up to half its width beside it.
-        (x.abs() < 0.25 * height && y.abs() < 0.6 * height).then_some((x.hypot(y), name))
-    };
-    let names = words.chunk_by(follows).filter_map(near);
-    names.min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, name)| name.to_owned())
+        (x.abs() < 0.25 * height && y.abs() < 0.6 * height).then_some((x.hypot(y), name, line))
+    });
+    let mut lines: Vec<_> = near.collect();
+    lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut names = lines.iter().map(|(_, name, _)| name);
+    let exact = names.clone().find_map(|name| known.get(name).copied());
+    let name = exact.or_else(|| names.find_map(|name| misread(name, &known)))?;
+    let stack = lines.iter().find(|(_, text, _)| text.starts_with(&plain("Stack Size")));
+    let count = stack.and_then(|(.., line)| stack_size(line).or_else(|| larger(line)));
+    Some((name.to_owned(), count))
 }
 
 /// What an expedition gives for its runes: lines such as "3x Exalted Orb", with nothing beside them.
@@ -901,10 +961,58 @@ mod tests {
             word("Orb", 790.0, 700.0),
         ];
         let known = || ["Expedition Logbook", "Verisium", "Exalted Orb"].into_iter();
-        let at = |mouse| hovered(&words, known(), mouse, 1600);
+        let at = |mouse| hovered(&words, known(), mouse, 1600, |_| None).map(|(name, _)| name);
         assert_eq!(at((290.0, 500.0)).as_deref(), Some("Expedition Logbook"));
         assert_eq!(at((760.0, 720.0)).as_deref(), Some("Exalted Orb"));
         assert_eq!(at((2400.0, 500.0)), None);
+    }
+
+    #[test]
+    fn reads_the_stack_size_of_the_item_under_the_mouse() {
+        let read = |count: &str| {
+            let word = |text: &str, x, y| {
+                let width = text.len() as f32 * 12.0;
+                Word { text: text.into(), x, y, width, height: 24.0 }
+            };
+            let words = [
+                word("Runic", 100.0, 100.0),
+                word("Alloy", 170.0, 100.0),
+                word("Stack", 90.0, 150.0),
+                word("Size:", 160.0, 150.0),
+                word(count, 230.0, 150.0),
+            ];
+            hovered(&words, ["Runic Alloy"].into_iter(), (160.0, 300.0), 1600, |_| None).unwrap().1
+        };
+        assert_eq!(read("14/5,000"), Some(14));
+        assert_eq!(read("I2,1l5/5,000"), Some(12115));
+        // Without its stroke this could be anything.
+        assert_eq!(read("1415000"), None);
+    }
+
+    #[test]
+    fn forgives_misread_names_but_not_numbers() {
+        let read = |text: &str| {
+            let word = Word { text: text.into(), x: 0.0, y: 0.0, width: 300.0, height: 24.0 };
+            let known = [
+                "Zarokh's Revolt",
+                "Esh's Prowess",
+                "Thaumaturgic Flux (Level 2)",
+                "Thaumaturgic Flux (Level 12)",
+                "Lesser Mind Rune",
+                "Lesser Body Rune",
+            ];
+            hovered(&[word], known.into_iter(), (150.0, 100.0), 1600, |_| None)
+                .map(|(name, _)| name)
+        };
+        // As Windows read them.
+        assert_eq!(read("ZAROI<WS REVOLT").as_deref(), Some("Zarokh's Revolt"));
+        assert_eq!(read("Esws PROWESS").as_deref(), Some("Esh's Prowess"));
+        let flux = read("Thaumaturgic Flux (Level I2)");
+        assert_eq!(flux.as_deref(), Some("Thaumaturgic Flux (Level 12)"));
+        assert_eq!(read("Thaumaturgic Flux (Level 13)"), None);
+        // As close to one as to the other.
+        assert_eq!(read("Lesser Bind Rune"), Some("Lesser Mind Rune".to_owned()));
+        assert_eq!(read("Lesser Bond Rune"), None);
     }
 
     #[test]

@@ -9,6 +9,13 @@ This project uses [Semantic Versioning](https://semver.org): MAJOR.MINOR.PATCH.
 While the version is 0.x, a MINOR release may also break things.
 The version number lives in `Cargo.toml`. Add an entry here for each one; `release.ps1` checks for it.
 
+## 0.10.2 (2026-12-31)
+
+- Fixed: items that the game does not copy were only found if poe.ninja had a price for them. Now everything on the currency exchange is found, such as every level of Thaumaturgic Flux. Without a poe.ninja price, the listings of the trade site are shown
+- Names that Windows misreads a little, such as those with "kh" in them, are recognised too
+- Prices are larger and stand out more. For a stack, the price of the whole stack comes first, also for items that the game does not copy
+- The icon in the system tray shows the version of the app when the mouse is on it
+
 ## 0.10.1 (2026-12-31)
 
 - Fixed: some items, such as those in the Expedition stash tab, had no price because the game does not copy them. The app now reads the name of the item under the mouse from the screen, if it is sold on the currency exchange

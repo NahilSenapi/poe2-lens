@@ -68,9 +68,9 @@ enum Event {
     Read(Reading),
     /// Carries a search number as well. `None` if no ritual window is open.
     Ritual(u64, anyhow::Result<Option<Ritual>>),
-    /// Carries a search number as well, and the name of the item under the mouse, which the game did
-    /// not copy.
-    Named(u64, String),
+    /// Carries a search number as well, and the name and stack size of the item under the mouse,
+    /// which the game did not copy.
+    Named(u64, String, Option<u32>),
     /// Gold and XP, read because the player opened the inventory.
     Tracked {
         taken: Instant,
@@ -604,12 +604,14 @@ impl App {
                     }
                 }
             }
-            Event::Named(number, name) => {
+            Event::Named(number, name, count) => {
                 self.reading = false;
                 if number == self.search_number {
                     self.tab = Tab::Price;
                     self.details = true;
-                    self.copied = Some(format!("Rarity: Currency\n{name}"));
+                    let stack = count.map(|count| format!("\n--------\nStack Size: {count}/"));
+                    let stack = stack.unwrap_or_default();
+                    self.copied = Some(format!("Rarity: Currency\n{name}{stack}"));
                     self.read_copied();
                 }
             }
@@ -1036,6 +1038,10 @@ impl App {
 
         let names = [item.name.as_str(), item.base.as_str()];
         let names = if item.name.is_empty() { &names[1..] } else { &names[..] };
+        // "Thaumaturgic Flux (Level 17)" is too long for one line.
+        let levelled = names[0].strip_suffix(')').and_then(|name| name.split_once(" ("));
+        let levelled = levelled.map(|(name, level)| [name, level]);
+        let names = levelled.as_ref().map_or(names, |names| &names[..]);
         theme::title(ui, names, theme::rarity(&item.rarity));
         let deadly = &mut self.settings.deadly;
         let before = deadly.len();
@@ -1097,7 +1103,7 @@ impl App {
         }
         for good in &goods {
             let price = match good.stack.price {
-                Some(_) => theme::bold(good.price(), 15.0),
+                Some(_) => theme::bold(good.price(), 17.0).color(theme::GOLD_LIT),
                 None => RichText::new(good.price()).color(theme::MUTED),
             };
             let name = good.short_name();
@@ -1164,7 +1170,7 @@ impl App {
         let exchange = self.item.as_ref().is_some_and(sold_on_exchange);
         ui.vertical_centered(|ui| {
             ui.label(if exchange { "Currency exchange price" } else { "Cheapest listing" });
-            theme::figure(ui, "...");
+            theme::price(ui, "...");
             ui.colored_label(theme::MUTED, "Searching");
             if exchange {
                 // The change in 7 days, or where the price is from.
@@ -1192,6 +1198,9 @@ impl App {
         };
         if results.listings.is_empty() {
             ui.label(match results.total {
+                0 if self.item.as_ref().is_some_and(sold_on_exchange) => {
+                    "poe.ninja has no price for this, and nobody lists it for sale right now."
+                }
                 0 => "No listings match. Clear a mod or accept lower rolls.",
                 _ => {
                     "The cheapest matches are all uniques. Select different mods or the exact base."
@@ -1207,7 +1216,7 @@ impl App {
         let baits = results.listings.iter().filter(|listing| listing.bait).count();
         ui.vertical_centered(|ui| {
             ui.label(if baits > 0 { "Cheapest believable listing" } else { "Cheapest listing" });
-            theme::figure(ui, &results.listings[baits].price);
+            theme::price(ui, &results.listings[baits].price);
             ui.colored_label(theme::MUTED, format!("{total} listings match"));
             if baits > 0 {
                 let text = "The grey prices are far below the rest, most likely bait.";
@@ -1226,7 +1235,7 @@ impl App {
                 0 => "-".to_owned(),
                 level => level.to_string(),
             };
-            let mut price = theme::bold(&listing.price, 15.0);
+            let mut price = theme::bold(&listing.price, 16.0).color(theme::GOLD_LIT);
             if listing.bait {
                 price = price.color(theme::MUTED);
             }
@@ -1241,10 +1250,13 @@ impl App {
         let (price, trend) = (quote.price, quote.trend());
         let stack = self.item.as_ref().and_then(|item| item.stack).unwrap_or(1);
         ui.vertical_centered(|ui| {
-            ui.label("Currency exchange price");
-            theme::figure(ui, price_text(price));
             if stack > 1 {
-                ui.label(format!("Stack of {stack}: {}", price_text(price * f64::from(stack))));
+                ui.label(theme::bold(format!("Your stack of {stack}"), 17.0));
+                theme::price(ui, &price_text(price * f64::from(stack)));
+                ui.label(theme::bold(format!("{} each", price_text(price)), 17.0));
+            } else {
+                ui.label("Currency exchange price");
+                theme::price(ui, &price_text(price));
             }
             if let Some(trend) = trend {
                 ui.colored_label(
@@ -2791,7 +2803,8 @@ fn log_event(event: &Event) {
                 r.error.as_ref().map(|e| format!("{e:#}"))
             ),
             Event::Ritual(number, Ok(items)) => format!("ritual window {number}: {items:?}"),
-            Event::Named(number, name) => format!("item under the mouse {number}: {name}"),
+            Event::Named(number, name, count) =>
+                format!("item under the mouse {number}: {name}, stack {count:?}"),
             Event::Ritual(number, Err(e)) => format!("ritual window {number} {}", failed(e)),
             Event::Tracked { gold, xp, .. } => format!("tracked: gold {gold:?}, XP {xp:?}"),
             Event::Castles(_, Ok(castles)) =>
@@ -2969,9 +2982,12 @@ fn read_offers(
     let words = picture.words()?;
     let ritual = read_ritual(client, league, picture, &words)?;
     if ritual.is_none() {
-        let known = client.exchange_prices(league)?.keys().map(String::as_str);
-        if let Some(name) = scan::hovered(&words, known, mouse, picture.height) {
-            return Ok(Event::Named(number, name));
+        let known = client.exchange_names(league)?;
+        let known = known.iter().map(String::as_str);
+        if let Some((name, count)) = scan::hovered(&words, known, mouse, picture.height, |line| {
+            scan::larger_stack_size(picture, line)
+        }) {
+            return Ok(Event::Named(number, name, count));
         }
     }
     Ok(Event::Ritual(number, Ok(ritual)))

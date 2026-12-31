@@ -351,6 +351,18 @@ impl Client {
         Ok(&self.prices.as_ref().expect("loaded above").by_name)
     }
 
+    /// Everything the currency exchange sells, also what nobody has priced lately.
+    pub fn exchange_names(&mut self, league: &str) -> Result<HashSet<String>> {
+        let mut names: HashSet<_> = self.exchange_prices(league)?.keys().cloned().collect();
+        let items = self.data("static")?;
+        let groups = items["result"].as_array().into_iter().flatten();
+        let entries = groups.filter_map(|group| group["entries"].as_array()).flatten();
+        // Headings have no picture.
+        let entries = entries.filter(|entry| entry["image"].is_string());
+        names.extend(entries.filter_map(|entry| entry["text"].as_str()).map(str::to_owned));
+        Ok(names)
+    }
+
     /// A copy of all exchange prices.
     pub fn market(&mut self, league: &str) -> Result<Prices> {
         self.exchange_prices(league)?;

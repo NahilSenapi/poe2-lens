@@ -98,7 +98,8 @@ unsafe fn add(window: HWND) {
     let mut data = data(window);
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     data.uCallbackMessage = WM_ICON;
-    for (to, from) in data.szTip.iter_mut().zip(crate::overlay::TITLE.encode_utf16()) {
+    let tip = format!("{} {}", crate::overlay::TITLE, crate::VERSION);
+    for (to, from) in data.szTip.iter_mut().zip(tip.encode_utf16()) {
         *to = from;
     }
     data.Anonymous.uVersion = NOTIFYICON_VERSION_4;

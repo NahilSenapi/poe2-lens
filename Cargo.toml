@@ -1,6 +1,6 @@
 [package]
 name = "poe2-lens"
-version = "0.10.1"
+version = "0.10.2"
 edition = "2024"
 repository = "https://github.com/NahilSenapi/poe2-lens"
 publish = false

@@ -855,14 +855,40 @@ pub fn figure(ui: &mut Ui, text: impl Into<String>) {
     let font = FontId::new(30.0, FontFamily::Name("bold".into()));
     let galley = ui.painter().layout_no_wrap(text.into(), font, GOLD_LIT);
     let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
+    emboss(ui.painter(), rect.min, galley);
+}
+
+/// Letters of gold.
+fn emboss(painter: &Painter, at: Pos2, galley: std::sync::Arc<egui::Galley>) {
     for (shift, color) in [
         (vec2(0.0, 3.0), Color32::from_black_alpha(200)),
         (vec2(0.0, 1.4), GOLD_DIM),
         (vec2(0.0, -0.7), GLINT),
         (vec2(0.0, 0.0), GOLD_LIT),
     ] {
-        ui.painter().galley_with_override_text_color(rect.min + shift, galley.clone(), color);
+        painter.galley_with_override_text_color(at + shift, galley.clone(), color);
     }
+}
+
+/// The answer of a price check, on a plate of its own as wide as the window.
+pub fn price(ui: &mut Ui, text: &str) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 58.0), Sense::hover());
+    let (face, painter) = (rect.shrink2(vec2(4.0, 5.0)), ui.painter());
+    drop_shadow(painter, face);
+    let edge = Color32::from_rgb(20, 10, 21);
+    glow(painter, face, edge, Color32::from_rgb(112, 24, 46));
+    wire(painter, &corners(face), 2.2, GOLD, true);
+    let layout = |size: f32| {
+        let font = FontId::new(size, FontFamily::Name("bold".into()));
+        painter.layout_no_wrap(text.to_owned(), font, GOLD_LIT)
+    };
+    let mut galley = layout(38.0);
+    let room = face.width() - 20.0;
+    if galley.size().x > room {
+        galley = layout(38.0 * room / galley.size().x);
+    }
+    emboss(painter, face.center() - galley.size() / 2.0, galley);
 }
 
 /// Not a button: the right stick, moved up and down.
