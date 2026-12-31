@@ -441,20 +441,46 @@ fn is_dark(picture: &Picture, x: f32, y: f32, size: f32) -> bool {
     inside.pixels.iter().all(|[b, g, r, _]| *b.max(g).max(r) < 70)
 }
 
+/// Windows mixes up letters that look alike.
+fn plain(text: &str) -> String {
+    let letters = text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase);
+    letters.map(|c| if matches!(c, 'i' | '1') { 'l' } else { c }).collect()
+}
+
+/// Whether both are next to each other in one line.
+fn follows(a: &Word, b: &Word) -> bool {
+    let gap = b.x - (a.x + a.width);
+    let below = (b.y + b.height / 2.0) - (a.y + a.height / 2.0);
+    below.abs() < 0.6 * a.height && (-0.5 * a.height..2.0 * a.height).contains(&gap)
+}
+
+/// The item whose name is nearest to the mouse, on a line of its own like the title of the game's
+/// description. The game does not copy every item. `height` is that of the screen.
+pub fn hovered<'a>(
+    words: &[Word],
+    known: impl Iterator<Item = &'a str>,
+    mouse: (f32, f32),
+    height: usize,
+) -> Option<String> {
+    let known: HashMap<String, &str> = known.map(|name| (plain(name), name)).collect();
+    let height = height as f32;
+    let near = |line: &[Word]| {
+        let name: String = line.iter().map(|word| plain(&word.text)).collect();
+        let name = *known.get(&name)?;
+        let (first, last) = (line.first()?, line.last()?);
+        let x = (first.x + last.x + last.width) / 2.0 - mouse.0;
+        let y = first.y + first.height / 2.0 - mouse.1;
+        // A description opens above its item, and up to half its width beside it.
+        (x.abs() < 0.25 * height && y.abs() < 0.6 * height).then_some((x.hypot(y), name))
+    };
+    let names = words.chunk_by(follows).filter_map(near);
+    names.min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, name)| name.to_owned())
+}
+
 /// What an expedition gives for its runes: lines such as "3x Exalted Orb", with nothing beside them.
 /// Its title is in a handwriting that Windows cannot read, so only the lines tell what it is.
 pub fn rewards<'a>(words: &[Word], known: impl Iterator<Item = &'a str>) -> Vec<(String, u32)> {
-    // Windows mixes up letters that look alike.
-    let plain = |text: &str| -> String {
-        let letters = text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase);
-        letters.map(|c| if matches!(c, 'i' | '1') { 'l' } else { c }).collect()
-    };
     let known: HashMap<String, &str> = known.map(|name| (plain(name), name)).collect();
-    let follows = |a: &Word, b: &Word| {
-        let gap = b.x - (a.x + a.width);
-        let below = (b.y + b.height / 2.0) - (a.y + a.height / 2.0);
-        below.abs() < 0.6 * a.height && (-0.5 * a.height..2.0 * a.height).contains(&gap)
-    };
     let lines = words.chunk_by(follows);
     let read = |line: &[Word]| {
         let (count, name) = line.split_first()?;
@@ -855,6 +881,30 @@ mod tests {
         let known = ["Swift Alloy", "Exalted Orb", "Orb of Alchemy"];
         let found = rewards(&words, known.into_iter());
         assert_eq!(found, [("Swift Alloy".to_owned(), 1), ("Exalted Orb".to_owned(), 3)]);
+    }
+
+    #[test]
+    fn finds_the_name_of_the_item_under_the_mouse() {
+        let word = |text: &str, x, y| {
+            let width = text.len() as f32 * 12.0;
+            Word { text: text.into(), x, y, width, height: 24.0 }
+        };
+        let words = [
+            word("Exped", 760.0, 25.0),
+            word("Expedition", 220.0, 260.0),
+            word("Logbook", 350.0, 260.0),
+            // Its description has names too, but not alone on a line.
+            word("Take", 200.0, 330.0),
+            word("Verisium", 260.0, 330.0),
+            // On the ground, further away.
+            word("Exalted", 700.0, 700.0),
+            word("Orb", 790.0, 700.0),
+        ];
+        let known = || ["Expedition Logbook", "Verisium", "Exalted Orb"].into_iter();
+        let at = |mouse| hovered(&words, known(), mouse, 1600);
+        assert_eq!(at((290.0, 500.0)).as_deref(), Some("Expedition Logbook"));
+        assert_eq!(at((760.0, 720.0)).as_deref(), Some("Exalted Orb"));
+        assert_eq!(at((2400.0, 500.0)), None);
     }
 
     #[test]

@@ -22,7 +22,7 @@ use windows_sys::Win32::{
         Gdi::{
             ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, EnumDisplayMonitors,
             GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
-            MONITORINFO, MonitorFromPoint, MonitorFromWindow, RGN_OR, SetWindowRgn,
+            MONITORINFO, MonitorFromPoint, MonitorFromWindow, RGN_OR, ScreenToClient, SetWindowRgn,
         },
     },
     Storage::FileSystem::FileTimeToLocalFileTime,
@@ -97,8 +97,9 @@ pub enum Event {
     Idle,
     /// The hotkey was pressed with the mouse on an item; empty if its text cannot be read.
     Copied(String),
-    /// The hotkey was pressed and the game copied nothing; this is what it showed instead.
-    Nothing(anyhow::Result<Picture>),
+    /// The hotkey was pressed and the game copied nothing; this is what it showed instead, and where
+    /// the mouse was in it.
+    Nothing(anyhow::Result<Picture>, (f32, f32)),
     /// The other hotkey was pressed; this is what the game showed.
     Pictured(anyhow::Result<Picture>),
     /// The player pressed the inventory key; the same, for gold and XP only.
@@ -971,12 +972,15 @@ unsafe fn run(dashboard: HWND, msg: &mut MSG, shared: &Mutex<Shared>, on_event: 
                         } else {
                             // GGG allows one reading of the clipboard or the screen per key press,
                             // so never both.
+                            let mut mouse = POINT::default();
+                            GetCursorPos(&mut mouse);
+                            ScreenToClient(game, &mut mouse);
                             on_event(match copy_hovered_item() {
                                 Some(text) => Event::Copied(text),
                                 None => {
                                     let picture = take_picture(game, |_, _| true);
                                     lock(shared).labels_stale = false;
-                                    Event::Nothing(picture)
+                                    Event::Nothing(picture, (mouse.x as f32, mouse.y as f32))
                                 }
                             });
                             // Not earlier, or they could still be fading in the picture.

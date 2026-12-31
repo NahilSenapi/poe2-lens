@@ -137,6 +137,10 @@ The official API offers none of this for PoE 2 (see above), so Ctrl+Shift+D (gol
 - Full LTO with one codegen unit: a release build takes about 3 minutes, for a 10% smaller exe.
 - Runs on an AMD processor and graphics card (Ryzen 9 7900X, Radeon RX 7800 XT) according to a tester's log.
 
+## Items the game does not copy
+
+- Ctrl+C gave nothing on items in the Expedition stash tab (seen 2026-12-31). `scan::hovered` then takes the exchange item whose name is nearest to the mouse from the one picture of that key press.
+
 ## Class portrait
 
 - Downloaded from poe2db.tw's picture server at run time, like item pictures; the artwork is the game's, so never put it in the repo. File names are the game's internal ones (`pictures::portrait`), checked 2026-12-31. The eight older classes have none before an ascendancy.

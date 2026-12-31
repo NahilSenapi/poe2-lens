@@ -9,6 +9,10 @@ This project uses [Semantic Versioning](https://semver.org): MAJOR.MINOR.PATCH.
 While the version is 0.x, a MINOR release may also break things.
 The version number lives in `Cargo.toml`. Add an entry here for each one; `release.ps1` checks for it.
 
+## 0.10.1 (2026-12-31)
+
+- Fixed: some items, such as those in the Expedition stash tab, had no price because the game does not copy them. The app now reads the name of the item under the mouse from the screen, if it is sold on the currency exchange
+
 ## 0.10.0 (2026-12-31)
 
 - The app has an icon in the system tray, next to the clock. Closing the window leaves the app there: click the icon to open it again, or right-click it to quit

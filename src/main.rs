@@ -68,6 +68,9 @@ enum Event {
     Read(Reading),
     /// Carries a search number as well. `None` if no ritual window is open.
     Ritual(u64, anyhow::Result<Option<Ritual>>),
+    /// Carries a search number as well, and the name of the item under the mouse, which the game did
+    /// not copy.
+    Named(u64, String),
     /// Gold and XP, read because the player opened the inventory.
     Tracked {
         taken: Instant,
@@ -189,6 +192,7 @@ enum Request {
         number: u64,
         league: String,
         picture: Picture,
+        mouse: (f32, f32),
     },
     /// Only gold and XP.
     Track {
@@ -395,8 +399,9 @@ impl App {
                     Request::Read { league, taken, picture } => {
                         Event::Read(read_picture(&mut client, league, taken, &picture))
                     }
-                    Request::Ritual { number, league, picture } => {
-                        Event::Ritual(number, read_ritual(&mut client, &league, &picture))
+                    Request::Ritual { number, league, picture, mouse } => {
+                        read_offers(&mut client, number, &league, &picture, mouse)
+                            .unwrap_or_else(|error| Event::Ritual(number, Err(error)))
                     }
                     Request::Track { taken, picture } => {
                         let (gold, xp) = read_inventory(&picture);
@@ -555,7 +560,7 @@ impl App {
                 self.copied = Some(text);
                 self.read_copied();
             }
-            Event::Overlay(overlay::Event::Nothing(picture)) => {
+            Event::Overlay(overlay::Event::Nothing(picture, mouse)) => {
                 if self.settings.second_screen {
                     self.tab = Tab::Price;
                 }
@@ -580,8 +585,9 @@ impl App {
                     Ok(picture) => {
                         self.reading = true;
                         let (number, league) = (self.search_number, self.league.clone());
-                        let _ = self.requests.send(Request::Ritual { number, league, picture });
-                        "Looking for a ritual window or expedition rewards...".to_owned()
+                        let _ =
+                            self.requests.send(Request::Ritual { number, league, picture, mouse });
+                        "Reading the screen...".to_owned()
                     }
                 });
             }
@@ -596,6 +602,15 @@ impl App {
                         }
                         Err(notice) => self.notice = Some(notice),
                     }
+                }
+            }
+            Event::Named(number, name) => {
+                self.reading = false;
+                if number == self.search_number {
+                    self.tab = Tab::Price;
+                    self.details = true;
+                    self.copied = Some(format!("Rarity: Currency\n{name}"));
+                    self.read_copied();
                 }
             }
             Event::Found(number, result) if number == self.search_number => {
@@ -2776,6 +2791,7 @@ fn log_event(event: &Event) {
                 r.error.as_ref().map(|e| format!("{e:#}"))
             ),
             Event::Ritual(number, Ok(items)) => format!("ritual window {number}: {items:?}"),
+            Event::Named(number, name) => format!("item under the mouse {number}: {name}"),
             Event::Ritual(number, Err(e)) => format!("ritual window {number} {}", failed(e)),
             Event::Tracked { gold, xp, .. } => format!("tracked: gold {gold:?}, XP {xp:?}"),
             Event::Castles(_, Ok(castles)) =>
@@ -2796,11 +2812,11 @@ fn log_event(event: &Event) {
                 Overlay::Copied(text) =>
                     format!("copied no item, but {} characters", text.chars().count()),
                 Overlay::Pictured(Ok(picture))
-                | Overlay::Nothing(Ok(picture))
+                | Overlay::Nothing(Ok(picture), _)
                 | Overlay::Inventory(Ok(picture)) =>
                     format!("picture of {}x{}", picture.width, picture.height),
                 Overlay::Pictured(Err(e))
-                | Overlay::Nothing(Err(e))
+                | Overlay::Nothing(Err(e), _)
                 | Overlay::Inventory(Err(e)) => format!("picture {}", failed(e)),
                 Overlay::Controller(controller) => format!("controller: {controller:?}"),
                 Overlay::Taken(hotkey) => format!("another app has {}", hotkey.label()),
@@ -2899,12 +2915,12 @@ fn read_ritual(
     client: &mut trade::Client,
     league: &str,
     picture: &Picture,
+    words: &[Word],
 ) -> anyhow::Result<Option<Ritual>> {
-    let words = picture.words()?;
-    let open = scan::ritual_title(&words, picture.height).is_some();
+    let open = scan::ritual_title(words, picture.height).is_some();
     log!("text recognition: {} words, ritual window: {open}", words.len());
     if !open {
-        return read_rewards(client, league, &words);
+        return read_rewards(client, league, words);
     }
     // Omens and currency can do without them.
     let (uniques, prices) = match client.uniques(league) {
@@ -2914,7 +2930,7 @@ fn read_ritual(
             Default::default()
         }
     };
-    let Some(found) = scan::ritual(picture, &words, client.icons()?, &uniques) else {
+    let Some(found) = scan::ritual(picture, words, client.icons()?, &uniques) else {
         return Ok(None);
     };
     let (grid, unknown) = (found.grid, found.unknown);
@@ -2940,6 +2956,25 @@ fn read_ritual(
         goods.push(Good { stack, others: stacks, dearer: tiers, at, size, copied: None });
     }
     Ok(Some(Ritual { grid, goods, unknown }))
+}
+
+/// What there is to price when the game copied nothing.
+fn read_offers(
+    client: &mut trade::Client,
+    number: u64,
+    league: &str,
+    picture: &Picture,
+    mouse: (f32, f32),
+) -> anyhow::Result<Event> {
+    let words = picture.words()?;
+    let ritual = read_ritual(client, league, picture, &words)?;
+    if ritual.is_none() {
+        let known = client.exchange_prices(league)?.keys().map(String::as_str);
+        if let Some(name) = scan::hovered(&words, known, mouse, picture.height) {
+            return Ok(Event::Named(number, name));
+        }
+    }
+    Ok(Event::Ritual(number, Ok(ritual)))
 }
 
 /// Prices what an expedition gives for its runes. It has no squares to put the prices on.
